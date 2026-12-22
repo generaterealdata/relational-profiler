@@ -1,0 +1,647 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/generaterealdata/relational-profiler/schema/report-1.0.json",
+  "title": "relational-profiler report",
+  "description": "Every finding of one relational-profiler run. Fields are only added in 1.x; a removal or change of meaning raises the major version.",
+  "type": "object",
+  "required": ["schema_version", "tool", "generated_at", "source", "settings", "summary", "findings", "tables",
+               "links", "cycles", "graph", "totals", "skipped", "warnings"],
+  "properties": {
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
+    "tool": {
+      "type": "object",
+      "required": ["name", "version", "url"],
+      "properties": {"name": {"const": "relational-profiler"}, "version": {"type": "string"}, "url": {"type": "string"}}
+    },
+    "generated_at": {"type": "string", "description": "UTC time, ISO 8601"},
+    "source": {
+      "type": "object",
+      "required": ["name", "path", "kind"],
+      "properties": {
+        "name": {"type": "string"},
+        "path": {"type": "string"},
+        "kind": {"enum": ["folder", "csv", "parquet", "sqlite", "postgresql", "mysql", "sqlserver", "oracle", "dataframe", "json", "excel",
+                          "zip", "duckdb", "sqldump"]},
+        "server": {"type": ["string", "null"], "description": "databases, e.g. PostgreSQL 17.12"}
+      }
+    },
+    "settings": {
+      "type": "object",
+      "required": ["min_score", "tolerance", "tolerance_percent", "where", "auto_totals", "include_values"],
+      "properties": {
+        "min_score": {"type": "number", "minimum": 0, "maximum": 1},
+        "tolerance": {"type": "number", "minimum": 0},
+        "tolerance_percent": {"type": "number", "minimum": 0},
+        "where": {"type": "object", "additionalProperties": {"type": "string"}},
+        "auto_totals": {"type": "boolean"},
+        "auto_rules": {"type": "boolean"},
+        "auto_duplicates": {"type": "boolean"},
+        "tips": {"type": "boolean", "description": "false with --no-tips"},
+        "include_values": {"type": "boolean"},
+        "mask_pii": {"type": "boolean", "description": "true with --mask-pii: no value of a personal-data column"}
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["tables", "columns", "rows", "links", "links_with_orphans", "orphan_rows", "self_references",
+                   "cycles", "totals_checks", "totals_with_mismatches", "tables_without_key", "problems", "warnings"],
+      "properties": {
+        "tables": {"$ref": "#/$defs/count"},
+        "columns": {"$ref": "#/$defs/count"},
+        "rows": {"$ref": "#/$defs/count"},
+        "links": {
+          "type": "object",
+          "required": ["declared", "inferred", "possible", "rejected"],
+          "properties": {
+            "declared": {"$ref": "#/$defs/count"}, "inferred": {"$ref": "#/$defs/count"},
+            "possible": {"$ref": "#/$defs/count"}, "rejected": {"$ref": "#/$defs/count"},
+            "configured": {"$ref": "#/$defs/count"}
+          }
+        },
+        "links_with_orphans": {"$ref": "#/$defs/count"},
+        "links_not_checked": {"$ref": "#/$defs/count"},
+        "links_without_rows": {"$ref": "#/$defs/count", "description": "links whose child table is empty: orphans not checked"},
+        "structure_only": {"type": "boolean", "description": "no table has any rows, so only the structure could be read"},
+        "date_checks": {"$ref": "#/$defs/count"},
+        "date_checks_with_violations": {"$ref": "#/$defs/count"},
+        "personal_data_columns": {"$ref": "#/$defs/count"},
+        "personal_data_real": {"$ref": "#/$defs/count", "description": "columns that fail --fail-on pii"},
+        "personal_data_shown": {"$ref": "#/$defs/count", "description": "personal-data columns whose values are in this file"},
+        "secret_columns": {"$ref": "#/$defs/count", "description": "passwords and keys: their values are never shown"},
+        "rules": {"$ref": "#/$defs/count", "description": "rules found in the data (design hints not counted)"},
+        "rules_with_exceptions": {"$ref": "#/$defs/count"},
+        "design_hints": {"$ref": "#/$defs/count"},
+        "duplicate_groups": {"$ref": "#/$defs/count", "description": "high-confidence groups of possible duplicates"},
+        "duplicate_rows": {"$ref": "#/$defs/count", "description": "rows beyond the first of each such group"},
+        "checks": {
+          "description": "only with checks of your own: how many ended which way",
+          "type": "object",
+          "properties": {"pass": {"$ref": "#/$defs/count"}, "fail": {"$ref": "#/$defs/count"},
+                         "warn": {"$ref": "#/$defs/count"}, "not_checked": {"$ref": "#/$defs/count"}}
+        },
+        "orphan_rows": {"$ref": "#/$defs/count"},
+        "self_references": {"$ref": "#/$defs/count"},
+        "cycles": {"$ref": "#/$defs/count"},
+        "totals_checks": {"$ref": "#/$defs/count"},
+        "totals_with_mismatches": {"$ref": "#/$defs/count"},
+        "tables_without_key": {"$ref": "#/$defs/count"},
+        "problems": {"$ref": "#/$defs/count"},
+        "warnings": {"$ref": "#/$defs/count"}
+      }
+    },
+    "notices": {"type": "array", "items": {"type": "string"}, "description": "what to know first: only the structure could be read, or a quick look"},
+    "quick": {
+      "type": "object",
+      "description": "only with --quick: part of the data was read and some checks were not run",
+      "required": ["rows_per_table", "tables_sampled", "checks_not_run"],
+      "properties": {"rows_per_table": {"type": ["integer", "null"]}, "tables_sampled": {"$ref": "#/$defs/count"},
+                     "checks_not_run": {"type": "array", "items": {"type": "string"}}}
+    },
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}},
+    "links": {"type": "array", "items": {"$ref": "#/$defs/link"}},
+    "cycles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["tables", "links"],
+        "properties": {
+          "tables": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+          "links": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "graph": {
+      "type": "object",
+      "required": ["unlinked_tables", "root_tables", "leaf_tables"],
+      "properties": {
+        "unlinked_tables": {"type": "array", "items": {"type": "string"}},
+        "root_tables": {"type": "array", "items": {"type": "string"}},
+        "leaf_tables": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "totals": {"type": "array", "items": {"$ref": "#/$defs/totals_check"}},
+    "skipped": {
+      "type": "array",
+      "items": {"type": "object", "required": ["file", "reason"],
+                "properties": {"file": {"type": "string"}, "reason": {"type": "string"}}}
+    },
+    "warnings": {"type": "array", "items": {"type": "string"}},
+    "changes": {
+      "description": "only with --baseline: what changed since the earlier run (problems new / fixed / grown, tables, row counts, columns, keys, links); the same object relational-profiler compare writes with --json",
+      "type": "object",
+      "required": ["before", "now", "problems", "tables_added", "tables_removed", "row_counts", "columns", "keys",
+                   "links_added", "links_removed", "links_changed"]
+    },
+    "date_checks": {
+      "description": "date order checks, across a link or inside a table (advisory)",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "later", "earlier", "link", "origin", "compared_as", "tolerance_days",
+                     "rows_compared", "violations", "share", "max_days_early", "child_key", "worst", "sql", "summary"],
+        "properties": {
+          "id": {"type": "string"},
+          "kind": {"enum": ["across_link", "same_table"]},
+          "later": {"$ref": "#/$defs/column_ref"},
+          "earlier": {"$ref": "#/$defs/column_ref"},
+          "link": {"type": ["string", "null"]},
+          "origin": {"enum": ["auto", "config", "user"]},
+          "compared_as": {"enum": ["date", "timestamp"]},
+          "tolerance_days": {"type": "number"},
+          "rows_compared": {"$ref": "#/$defs/count"},
+          "violations": {"$ref": "#/$defs/count"},
+          "likely_meaning_differs": {"type": "boolean", "description": "found by name, but more than half of the rows break it: one of the dates probably means something else, so it is a note (kind dates_meaning)"},
+          "share": {"$ref": "#/$defs/share"},
+          "max_days_early": {"type": ["integer", "null"]},
+          "child_key": {"type": ["string", "null"]},
+          "worst": {"type": "array", "items": {"type": "object", "required": ["key", "later", "earlier", "days"]}},
+          "sql": {"type": ["string", "null"]},
+          "summary": {"type": "string"}
+        }
+      }
+    },
+    "rules": {
+      "description": "rules found inside the data (advisory) and design hints. Rules with exceptions and confidence high are findings of kind rule; design hints whose copies differ are notes of kind design.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "table", "columns", "rule", "confidence", "evidence", "rows_checked", "exceptions",
+                     "share", "examples", "sql", "summary"],
+        "properties": {
+          "id": {"type": "string", "description": "stable across runs; rules: ignore in the links file takes it"},
+          "kind": {"enum": ["column_rule", "conditional", "derived", "date_order", "overlap", "row_limit", "rare_value", "copied_column",
+                            "code_list"]},
+          "table": {"type": "string"},
+          "columns": {"type": "array", "items": {"type": "string"}},
+          "rule": {"type": "string", "description": "the rule in plain words"},
+          "confidence": {"enum": ["high", "medium"], "description": "high: the column names back up what the values show"},
+          "evidence": {"type": "array", "items": {"type": "string"}},
+          "rows_checked": {"$ref": "#/$defs/count"},
+          "exceptions": {"$ref": "#/$defs/count"},
+          "share": {"$ref": "#/$defs/share"},
+          "examples": {"type": "array", "items": {"type": "object"}},
+          "sql": {"type": ["string", "null"], "description": "lists the rows that break the rule"},
+          "summary": {"type": "string"}
+        }
+      }
+    },
+    "checks": {
+      "description": "only with checks of your own (checks: in the links file, or checks= in Python).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "table", "columns", "rule", "where", "allowed", "level", "status", "rows_checked",
+                     "exceptions", "share", "examples", "sql", "summary"],
+        "properties": {
+          "id": {"type": "string", "description": "the name given to the check, or the rule in words"},
+          "kind": {"enum": ["never_empty", "unique", "one_of", "between", "matches", "length", "row_count", "newest",
+                            "compare", "condition"]},
+          "table": {"type": "string"},
+          "columns": {"type": "array", "items": {"type": "string"}},
+          "rule": {"type": "string", "description": "what is checked, in words"},
+          "where": {"type": ["string", "null"], "description": "the filter: only these rows are checked"},
+          "allowed": {"type": ["string", "null"], "description": "exceptions allowed: 1% or 5 rows"},
+          "level": {"enum": ["fail", "warn"]},
+          "status": {"enum": ["pass", "fail", "warn", "not_checked"]},
+          "rows_checked": {"type": ["integer", "null"]},
+          "exceptions": {"type": ["integer", "null"], "description": "rows that break it; null for row_count and newest"},
+          "share": {"$ref": "#/$defs/share"},
+          "examples": {"type": "array", "items": {"type": "object"}, "description": "the first bad rows: their key and the values checked"},
+          "sql": {"type": ["string", "null"], "description": "lists the rows that break it"},
+          "summary": {"type": "string"}
+        }
+      }
+    },
+    "duplicates": {
+      "description": "possible duplicates, one entry per table that has any: the same person or company entered more than once. Missing with --no-duplicates.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "table", "columns", "key", "rows_compared", "groups", "group_count", "duplicate_rows",
+                     "confidence", "evidence", "sql", "summary"],
+        "properties": {
+          "id": {"type": "string"},
+          "table": {"type": "string"},
+          "columns": {"type": "array", "items": {"type": "string"}, "description": "the identity columns compared"},
+          "key": {"type": ["string", "null"], "description": "the key column the group keys are from (null with --no-values)"},
+          "rows_compared": {"$ref": "#/$defs/count"},
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["rows", "keys", "matched", "confidence", "values"],
+              "properties": {
+                "values": {"type": "array", "items": {"type": "object"}, "description": "the compared values of each row, up to 10 rows; empty with --mask-pii or --no-values"},
+                "rows": {"type": "integer", "minimum": 2},
+                "keys": {"type": "array", "items": {"$ref": "#/$defs/value"}},
+                "matched": {"type": "array", "items": {"type": "string"}},
+                "confidence": {"enum": ["high", "medium"]}
+              }
+            }
+          },
+          "group_count": {"$ref": "#/$defs/count"},
+          "duplicate_rows": {"$ref": "#/$defs/count", "description": "rows beyond the first of each high-confidence group"},
+          "confidence": {"enum": ["high", "medium"]},
+          "evidence": {"type": "array", "items": {"type": "string"}},
+          "sql": {"type": ["string", "null"]},
+          "summary": {"type": "string"}
+        }
+      }
+    },
+    "declared_vs_found": {
+      "description": "SQLite and databases: declared links, the ones the data breaks, and links found only in the data",
+      "type": ["object", "null"],
+      "required": ["declared", "declared_broken", "declared_not_checked", "found_only_in_data", "configured"],
+      "properties": {
+        "declared": {"type": "array", "items": {"type": "string"}},
+        "declared_broken": {"type": "array", "items": {"type": "object", "required": ["link", "orphan_rows"]}},
+        "declared_not_checked": {"type": "array", "items": {"type": "string"}},
+        "found_only_in_data": {"type": "array", "items": {"type": "object", "required": ["link", "score", "orphan_rows"]}},
+        "configured": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "config": {
+      "description": "the links file used (relational-profiler.yml), or null",
+      "type": ["object", "null"],
+      "required": ["path", "accepted", "rejected", "totals", "ignored_tables", "ignored_columns"],
+      "properties": {
+        "path": {"type": "string"},
+        "accepted": {"type": "array", "items": {"type": "string"}},
+        "rejected": {"type": "array", "items": {"type": "string"}},
+        "totals": {"type": "array", "items": {"type": "string"}},
+        "dates": {"type": "array", "items": {"type": "string"}, "description": "the date checks as written"},
+        "ignored_tables": {"type": "array", "items": {"type": "string"}},
+        "ignored_columns": {"type": "array", "items": {"type": "string"}},
+        "ignored_rules": {"type": "array", "items": {"type": "string"}, "description": "rules: ignore"},
+        "periods": {"type": "array", "items": {"type": "string"}, "description": "rules: periods, as written"},
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "rules: limits, as written"},
+        "ignored_duplicates": {"type": "array", "items": {"type": "string"}, "description": "duplicates: ignore"},
+        "checks": {"type": "integer", "description": "how many checks of your own"}
+      }
+    },
+    "baseline": {
+      "description": "Only with --baseline: problems compared with an earlier run, matched by link or totals check.",
+      "type": "object",
+      "required": ["baseline", "checked", "new", "fixed", "unchanged", "worse"],
+      "properties": {
+        "baseline": {
+          "type": "object",
+          "properties": {"source": {"type": ["string", "null"]}, "generated_at": {"type": ["string", "null"]},
+                         "tool_version": {"type": ["string", "null"]}}
+        },
+        "checked": {"type": "array", "items": {"enum": ["orphans", "totals", "not-checked", "dates", "pii", "rules", "duplicates", "checks"]}},
+        "new": {"$ref": "#/$defs/issues"},
+        "fixed": {"$ref": "#/$defs/issues"},
+        "unchanged": {"$ref": "#/$defs/issues"},
+        "worse": {
+          "type": "array",
+          "items": {"type": "object", "required": ["issue", "before", "now", "message"],
+                    "properties": {"issue": {"type": "string"}, "before": {"type": ["integer", "null"]},
+                                   "now": {"type": ["integer", "null"]}, "message": {"type": "string"}}}
+        },
+        "growth_limit": {"type": "string", "description": "only with --fail-on-growth: rows:N or pct:P"},
+        "grown": {
+          "description": "only with --fail-on-growth: the worse entries that grew past the limit; they fail the run",
+          "type": "array",
+          "items": {"type": "object", "required": ["issue", "before", "now", "message", "extra", "percent"],
+                    "properties": {"issue": {"type": "string"}, "before": {"type": "integer"},
+                                   "now": {"type": "integer"}, "message": {"type": "string"},
+                                   "extra": {"type": "integer"}, "percent": {"type": ["number", "null"]}}}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "issues": {
+      "type": "array",
+      "items": {"type": "object", "required": ["issue", "message"],
+                "properties": {"issue": {"type": "string"}, "message": {"type": "string"}}}
+    },
+    "count": {"type": "integer", "minimum": 0},
+    "share": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+    "value": {"type": ["string", "number", "boolean", "null"]},
+    "finding": {
+      "type": "object",
+      "required": ["severity", "kind", "message"],
+      "properties": {
+        "severity": {"enum": ["problem", "warning", "note"]},
+        "kind": {"enum": ["orphans", "self_pointing", "declared_key_broken", "no_key", "table", "empty_table",
+                          "totals", "cycle", "possible_links", "skipped", "input", "link_table",
+                          "not_checked", "sampled", "no_declared_links", "dates", "pii", "pii_possible", "secret", "rule",
+                          "design", "duplicates", "dates_meaning", "check", "check_warning"]},
+        "message": {"type": "string"},
+        "table": {"type": "string"},
+        "link": {"type": "string"},
+        "check": {"type": "string"},
+        "rule": {"type": "string", "description": "the rule id"},
+        "rows": {"$ref": "#/$defs/count"}
+      }
+    },
+    "table": {
+      "type": "object",
+      "required": ["name", "source", "format", "rows", "column_count", "primary_key", "declared_primary_key",
+                   "key_candidates", "columns", "warnings"],
+      "properties": {
+        "name": {"type": "string"},
+        "comment": {"type": ["string", "null"], "description": "the comment stored in the database"},
+        "source": {"type": "string"},
+        "format": {"enum": ["csv", "parquet", "sqlite", "postgresql", "mysql", "sqlserver", "oracle", "dataframe", "json", "excel", "duckdb",
+                            "sql"]},
+        "estimated_rows": {"type": ["integer", "null"], "description": "databases: the server's own estimate"},
+        "composite_key": {
+          "type": ["object", "null"],
+          "description": "a key of more than one column: declared (checked) or inferred (unique and never empty in the data)",
+          "required": ["columns", "origin", "unique", "rows_with_empty", "repeated", "reasons"],
+          "properties": {
+            "columns": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+            "origin": {"enum": ["declared", "inferred"]},
+            "unique": {"type": "boolean"},
+            "rows_with_empty": {"$ref": "#/$defs/count"},
+            "repeated": {"$ref": "#/$defs/count"},
+            "reasons": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "sample": {
+          "type": ["object", "null"],
+          "description": "set when only part of the table was read (--sample); for files, estimated_rows is the exact number of rows when it is known",
+          "required": ["rows_read", "estimated_rows"],
+          "properties": {"rows_read": {"$ref": "#/$defs/count"}, "estimated_rows": {"type": ["integer", "null"]},
+                         "method": {"enum": ["first", "random"]},
+                         "note": {"type": ["string", "null"], "description": "how the random sample was taken, or why it fell back to the first rows"}}
+        },
+        "rows": {"$ref": "#/$defs/count"},
+        "column_count": {"$ref": "#/$defs/count"},
+        "primary_key": {
+          "type": ["object", "null"],
+          "required": ["column", "origin", "score"],
+          "properties": {
+            "column": {"type": "string"},
+            "origin": {"enum": ["declared", "inferred"]},
+            "score": {"type": "number"}
+          }
+        },
+        "declared_primary_key": {"type": "array", "items": {"type": "string"}},
+        "key_candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["column", "score", "declared", "reasons"],
+            "properties": {
+              "column": {"type": "string"},
+              "score": {"type": "number", "minimum": 0, "maximum": 1},
+              "declared": {"type": "boolean"},
+              "reasons": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "columns": {"type": "array", "items": {"$ref": "#/$defs/column"}},
+        "warnings": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "column": {
+      "type": "object",
+      "required": ["name", "position", "type", "kind", "storage", "id_like", "read_as_text_reason", "declared_type",
+                   "key_candidate", "nulls", "null_share", "distinct", "distinct_share", "unique", "min", "max",
+                   "mean", "length", "top_values", "histogram", "warnings", "distinct_after_trim_and_case"],
+      "properties": {
+        "name": {"type": "string"},
+        "position": {"$ref": "#/$defs/count"},
+        "type": {"enum": ["integer", "decimal", "text", "date", "timestamp", "boolean", "empty", "other"]},
+        "kind": {"enum": ["integer", "decimal", "text", "date", "timestamp", "boolean", "empty", "other"]},
+        "storage": {"type": "string"},
+        "id_like": {"type": "boolean"},
+        "read_as_text_reason": {"type": ["string", "null"]},
+        "personal_data": {
+          "type": ["object", "null"],
+          "description": "the column looks like personal data, or like a password or key (kind secret)",
+          "required": ["kind", "label", "confidence", "reasons", "share", "test_data"],
+          "properties": {
+            "kind": {"enum": ["email", "phone", "person_name", "address", "national_id", "card_number", "ip_address",
+                              "date_of_birth", "secret"]},
+            "label": {"type": "string"},
+            "confidence": {"enum": ["high", "medium", "low"]},
+            "reasons": {"type": "array", "items": {"type": "string"}},
+            "share": {"type": ["number", "null"]},
+            "test_data": {"type": "boolean"}
+          }
+        },
+        "values_hidden": {"enum": ["personal data", "secret", null], "description": "why no value of this column is in the file; null when they are shown like any other"},
+        "declared_type": {"type": ["string", "null"]},
+        "nullable": {"type": ["boolean", "null"], "description": "false when declared NOT NULL, null when the source declares nothing"},
+        "default": {"type": ["string", "null"], "description": "the declared default, as written in the source"},
+        "comment": {"type": ["string", "null"], "description": "the comment stored in the database"},
+        "key_candidate": {"type": "boolean"},
+        "nulls": {"$ref": "#/$defs/count"},
+        "null_share": {"$ref": "#/$defs/share"},
+        "distinct": {"$ref": "#/$defs/count"},
+        "distinct_share": {"$ref": "#/$defs/share"},
+        "distinct_after_trim_and_case": {"type": ["integer", "null"]},
+        "unique": {"type": "boolean"},
+        "min": {"$ref": "#/$defs/value"},
+        "max": {"$ref": "#/$defs/value"},
+        "mean": {"type": ["number", "null"]},
+        "length": {
+          "type": ["object", "null"],
+          "required": ["min", "max", "avg"],
+          "properties": {"min": {"type": ["integer", "null"]}, "max": {"type": ["integer", "null"]},
+                         "avg": {"type": ["number", "null"]}}
+        },
+        "top_values": {
+          "type": "array",
+          "items": {"type": "object", "required": ["value", "count"],
+                    "properties": {"value": {"$ref": "#/$defs/value"}, "count": {"$ref": "#/$defs/count"}}}
+        },
+        "histogram": {
+          "type": ["object", "null"],
+          "required": ["per_value", "bins"],
+          "properties": {
+            "per_value": {"type": "boolean"},
+            "bins": {
+              "type": "array",
+              "items": {"type": "object", "required": ["from", "to", "count"],
+                        "properties": {"from": {"$ref": "#/$defs/value"}, "to": {"$ref": "#/$defs/value"},
+                                       "count": {"$ref": "#/$defs/count"}}}
+            }
+          }
+        },
+        "warnings": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "column_ref": {
+      "type": "object",
+      "required": ["table", "column"],
+      "properties": {"table": {"type": "string"}, "column": {"type": "string"},
+                     "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                                 "description": "the column list; more than one for a link of several columns, whose column is then the display form (a, b)"}}
+    },
+    "link": {
+      "type": "object",
+      "required": ["id", "child", "parent", "status", "declared", "score", "score_parts", "match", "evidence",
+                   "guard", "note", "health"],
+      "properties": {
+        "id": {"type": "string"},
+        "child": {"$ref": "#/$defs/column_ref"},
+        "parent": {"$ref": "#/$defs/column_ref"},
+        "status": {"enum": ["declared", "configured", "inferred", "possible", "rejected"],
+                   "description": "configured: accepted in relational-profiler.yml"},
+        "declared": {"type": "boolean"},
+        "score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "score_parts": {
+          "type": ["object", "null"],
+          "required": ["overlap", "name", "type", "distinct_ratio"],
+          "properties": {
+            "overlap": {"$ref": "#/$defs/share"}, "name": {"$ref": "#/$defs/share"},
+            "type": {"$ref": "#/$defs/share"}, "distinct_ratio": {"$ref": "#/$defs/share"}
+          }
+        },
+        "match": {
+          "type": ["object", "null"],
+          "required": ["child_distinct", "parent_distinct", "matched_distinct", "containment",
+                       "after_trim_and_case", "after_leading_zeros"],
+          "properties": {
+            "child_distinct": {"$ref": "#/$defs/count"},
+            "parent_distinct": {"$ref": "#/$defs/count"},
+            "matched_distinct": {"$ref": "#/$defs/count"},
+            "containment": {"$ref": "#/$defs/share"},
+            "after_trim_and_case": {"$ref": "#/$defs/share"},
+            "after_leading_zeros": {"$ref": "#/$defs/share"}
+          }
+        },
+        "evidence": {"type": "array", "items": {"type": "string"}},
+        "guard": {"type": ["string", "null"], "description": "why the score was limited, in words"},
+        "reason": {"type": ["string", "null"], "description": "short reason why it was held back"},
+        "fits_into": {
+          "type": ["array", "null"],
+          "description": "rejected links: up to 3 keys the column's values fit inside, tightest fit first",
+          "items": {"type": "object", "required": ["table", "column", "share", "parent_keys"],
+                    "properties": {"table": {"type": "string"}, "column": {"type": "string"},
+                                   "share": {"$ref": "#/$defs/share"},
+                                   "parent_keys": {"type": ["integer", "null"]}}}
+        },
+        "note": {"type": ["string", "null"]},
+        "health": {
+          "type": ["object", "null"],
+          "required": ["child_rows", "child_nulls", "orphans", "cardinality", "optional", "children_per_parent",
+                       "join_coverage", "self_reference", "self_pointing_rows"],
+          "properties": {
+            "child_rows": {"$ref": "#/$defs/count"},
+            "child_nulls": {"$ref": "#/$defs/count"},
+            "orphans": {
+              "type": "object",
+              "required": ["rows", "share", "distinct_values", "samples", "fixed_by_trim_and_case",
+                           "fixed_by_leading_zeros"],
+              "properties": {
+                "rows": {"type": ["integer", "null"], "minimum": 0, "description": "null when the link was not checked: never 0"},
+                "share": {"$ref": "#/$defs/share"},
+                "distinct_values": {"$ref": "#/$defs/count"},
+                "samples": {
+                  "type": "array",
+                  "items": {"type": "object", "required": ["value", "count"],
+                            "properties": {"value": {"$ref": "#/$defs/value"}, "count": {"$ref": "#/$defs/count"}}}
+                },
+                "fixed_by_trim_and_case": {"$ref": "#/$defs/count"},
+                "fixed_by_leading_zeros": {"$ref": "#/$defs/count"},
+                "child_key": {"type": ["string", "null"]},
+                "rows_by_key": {
+                  "type": "array",
+                  "items": {"type": "object", "required": ["key", "value"],
+                            "properties": {"key": {"$ref": "#/$defs/value"}, "value": {"$ref": "#/$defs/value"}}}
+                },
+                "sql": {"type": ["string", "null"]},
+                "checked": {"type": "boolean", "description": "false when the orphans could not be counted (no index on a sampled parent, or a failed lookup)"},
+                "checked_on_server": {"type": "boolean", "description": "the parent was sampled, so the child values were looked up on the server"},
+                "checked_in_full_file": {"type": "boolean", "description": "the parent file was sampled, so the child values were looked up in every row of it"},
+                "estimated_rows": {"type": ["integer", "null"], "description": "sampled child: orphan rows estimated for the whole table"},
+                "not_checked_reason": {"type": "string", "description": "\"no rows\" when the child table is empty"},
+                "suggested_index": {"type": ["string", "null"], "description": "the CREATE INDEX that would make the check possible; a suggestion, never run"}
+              }
+            },
+            "sampled": {
+              "type": "object",
+              "description": "whether the child or parent table was read as a sample",
+              "properties": {"child": {"type": "boolean"}, "parent": {"type": "boolean"}}
+            },
+            "cardinality": {"enum": ["1:1", "1:N", null]},
+            "optional": {"type": "boolean"},
+            "children_per_parent": {
+              "type": ["object", "null"],
+              "required": ["min", "avg", "max"],
+              "properties": {"min": {"type": "integer"}, "avg": {"type": "number"}, "max": {"type": "integer"}}
+            },
+            "join_coverage": {
+              "type": "object",
+              "required": ["parent_keys", "parents_with_children", "share"],
+              "properties": {
+                "parent_keys": {"$ref": "#/$defs/count"},
+                "parents_with_children": {"type": ["integer", "null"], "minimum": 0, "description": "null when the parent was sampled and the child too (unknown)"},
+                "share": {"$ref": "#/$defs/share"}
+              }
+            },
+            "self_reference": {"type": "boolean"},
+            "self_pointing_rows": {"type": ["integer", "null"], "minimum": 0}
+          }
+        }
+      }
+    },
+    "totals_check": {
+      "type": "object",
+      "required": ["id", "parent", "child", "link", "origin", "filters", "tolerance", "parents_compared",
+                   "parent_nulls", "matches", "match_share", "mismatches", "parents_without_children",
+                   "typical_gap", "typical_gap_share", "parent_higher", "parent_lower", "total_gap", "worst",
+                   "summary"],
+      "properties": {
+        "id": {"type": "string"},
+        "parent": {"type": "object", "required": ["table", "column", "key"]},
+        "child": {"type": "object", "required": ["table", "column", "key"]},
+        "link": {"type": "string"},
+        "origin": {"enum": ["user", "auto", "config"]},
+        "filters": {
+          "type": "object",
+          "required": ["parent", "child"],
+          "properties": {"parent": {"type": ["string", "null"]}, "child": {"type": ["string", "null"]}}
+        },
+        "tolerance": {
+          "type": "object",
+          "required": ["absolute", "percent"],
+          "properties": {"absolute": {"type": "number"}, "percent": {"type": "number"}}
+        },
+        "parents_compared": {"$ref": "#/$defs/count"},
+        "parent_nulls": {"$ref": "#/$defs/count"},
+        "matches": {"$ref": "#/$defs/count"},
+        "match_share": {"$ref": "#/$defs/share"},
+        "mismatches": {"$ref": "#/$defs/count"},
+        "parents_without_children": {"$ref": "#/$defs/count"},
+        "typical_gap": {"type": ["number", "null"]},
+        "typical_gap_share": {"type": ["number", "null"]},
+        "parent_higher": {"$ref": "#/$defs/count"},
+        "parent_lower": {"$ref": "#/$defs/count"},
+        "total_gap": {"type": ["number", "null"]},
+        "worst": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key", "parent_value", "child_sum", "gap"],
+            "properties": {"key": {"$ref": "#/$defs/value"}, "parent_value": {"type": "number"},
+                           "child_sum": {"type": "number"}, "gap": {"type": "number"}}
+          }
+        },
+        "summary": {"type": "string"},
+        "explanations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["pattern", "rows", "share", "message", "suggestion"],
+            "properties": {
+              "pattern": {"enum": ["status_value", "zero_parent", "no_children", "ratio", "difference", "rounding"]},
+              "rows": {"$ref": "#/$defs/count"},
+              "share": {"$ref": "#/$defs/share"},
+              "message": {"type": "string"},
+              "suggestion": {"type": ["string", "null"]}
+            }
+          }
+        }
+      }
+    }
+  }
+}

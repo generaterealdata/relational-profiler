@@ -1,0 +1,26 @@
+# Links file for the demo shop: what the data alone cannot tell the profiler.
+# relational-profiler picks this file up because it sits beside the data. Run with --no-config to see the
+# report without it.
+version: 1
+
+links:
+  accept:
+    # sales_rep_id holds employee ids, but its name does not say so, so it is held back: small whole
+    # numbers match by chance too often.
+    # Naming the parent table is enough: its key, employees.employee_id, is used.
+    - orders.sales_rep_id -> employees
+
+where:
+  # Cancelled orders keep their lines but show a total of 0: leave them out of the totals check.
+  orders: status <> 'cancelled'
+
+checks:
+  # What only you know about your data. The second one fails: order 77 has the wrong year.
+  - one_of: orders.status
+    values: [paid, shipped, refunded, cancelled]
+  - between: orders.order_date
+    min: 2026-01-01
+    name: orders start in 2026
+  - condition: order_items
+    sql: abs(line_total - quantity * unit_price) < 0.01
+    name: line_total is quantity times unit_price

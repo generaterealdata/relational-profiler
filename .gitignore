@@ -1,0 +1,50 @@
+_internal/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Outputs of local runs (reports can hold data values)
+relational-profiler-demo/
+report.html
+explore.html
+changes.html
+database-docs/
+report.json
+*.mmd.tmp
+orphans/
+
+# Local test data and servers: downloaded sample databases, portable database servers, their data and the
+# test admin URLs with passwords (dbservers/test-urls.json)
+realdata/
+dbservers/
+# portable Python builds for testing older versions (official NuGet packages, see CONTRIBUTING.md)
+pythons/
+
+# Temporary folders, browser profiles, secrets
+*.tmp
+*.log
+.tmp/
+tmp/
+**/.chrome-profile/
+**/rp-chrome-*/
+.env
+.env.*
+*.pem
+*.key
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

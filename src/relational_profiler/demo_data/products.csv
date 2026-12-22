@@ -1,0 +1,41 @@
+sku,name,category,unit_price,warehouse_id
+000137,Nut 1,Tools,79.05,2
+000174,Washer 2,Paint,65.64,3
+000211,Hammer 3,Garden,15.43,4
+000248,Wrench 4,Lighting,65.62,1
+000285,Drill bit 5,Fasteners,59.51,2
+000322,Primer 6,Tools,69.73,3
+000359,Brush 7,Paint,31.84,4
+000396,Roller 8,Garden,34.31,1
+000433,Trowel 9,Lighting,46.20,2
+000470,Hose 10,Fasteners,48.80,3
+000507,Rake 11,Tools,15.14,4
+000544,Bulb 12,Paint,70.14,1
+000581,Lamp 13,Garden,34.86,2
+000618,Switch 14,Lighting,44.92,3
+000655,Screw 15,Fasteners,45.45,4
+000692,Clamp 16,Tools,5.35,1
+000729,Saw 17,Paint,53.78,2
+000766,Tape 18,Garden,33.87,3
+000803,Glue 19,Lighting,6.49,4
+000840,Bolt 20,Fasteners,48.28,1
+000877,Nut 21,Tools,71.54,2
+000914,Washer 22,Paint,6.42,3
+000951,Hammer 23,Garden,45.67,4
+000988,Wrench 24,Lighting,58.89,1
+001025,Drill bit 25,Fasteners,57.93,2
+001062,Primer 26,Tools,12.33,3
+001099,Brush 27,Paint,57.96,4
+000136,Roller 28,Garden,21.67,1
+000173,Trowel 29,Lighting,55.68,2
+000210,Hose 30,Fasteners,71.68,3
+000247,Rake 31,Tools,19.01,4
+000284,Bulb 32,Paint,5.77,1
+000321,Lamp 33,Garden,39.05,2
+000358,Switch 34,Lighting,25.90,3
+000395,Screw 35,Fasteners,30.41,4
+000432,Clamp 36,Tools,73.32,1
+000469,Saw 37,Paint,41.16,2
+000506,Tape 38,Garden,63.37,3
+000543,Glue 39,Lighting,1.89,4
+000580,Bolt 40,Fasteners,63.08,1

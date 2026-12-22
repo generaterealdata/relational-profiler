@@ -1,0 +1,16 @@
+# A pre-commit hook (https://pre-commit.com). Name your data with args, for example:
+#
+#   - repo: <this repository>
+#     rev: <a tag or commit>
+#     hooks:
+#       - id: relational-profiler
+#         args: [tests/seed, --fail-on, orphans]
+#
+# It runs when a data file changes, writes no files and prints the summary when something fails.
+- id: relational-profiler
+  name: relational-profiler
+  description: Profile a folder of data files and fail on orphan rows or other problems you name.
+  entry: relational-profiler profile --markdown -
+  language: python
+  pass_filenames: false
+  files: (\.(csv|tsv|csv\.gz|tsv\.gz|parquet|pq|sqlite|sqlite3|db|db3)|relational-profiler\.yml)$

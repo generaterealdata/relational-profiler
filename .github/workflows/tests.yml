@@ -1,0 +1,223 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Files and SQLite on every supported Python; Windows and macOS on the oldest and newest.
+    # (The database tests skip here: no servers in this job.)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - {os: windows-latest, python-version: "3.10"}
+          - {os: windows-latest, python-version: "3.14"}
+          - {os: macos-latest, python-version: "3.10"}
+          - {os: macos-latest, python-version: "3.14"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Test
+        run: python -m pytest -rs
+      - name: Demo runs
+        run: relational-profiler demo --out-dir demo-out
+
+  action:
+    # The GitHub Action in action.yml, run on the bundled demo data (which passes --fail-on pii).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        id: rp
+        with:
+          path: src/relational_profiler/demo_data
+          fail-on: pii
+      - name: The report was written
+        run: test -s "${{ steps.rp.outputs.report }}" && test -s "${{ steps.rp.outputs.json }}"
+
+  databases:
+    # PostgreSQL, MySQL and MariaDB as service containers: tests/test_databases.py and tests/test_sampling.py run
+    # against real servers. The passwords below are for these throw-away CI containers only.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: rp-ci-admin
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: rp-ci-admin
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -prp-ci-admin"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: rp-ci-admin
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      RP_TEST_POSTGRES_URL: postgresql://postgres:rp-ci-admin@127.0.0.1:5432/postgres
+      RP_TEST_MYSQL_URL: mysql://root:rp-ci-admin@127.0.0.1:3306/
+      RP_TEST_MARIADB_URL: mysql://root:rp-ci-admin@127.0.0.1:3307/
+      RP_TEST_REQUIRE_SERVERS: "1"  # a missing server fails the job instead of skipping its tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install with the database drivers
+        run: python -m pip install -e ".[test,postgres,mysql]"
+      - name: Database tests
+        run: python -m pytest tests/test_databases.py tests/test_sampling.py -rs
+
+  lowest:
+    # Every lower bound in pyproject.toml is a promise: here all tests run with exactly those versions, on the oldest
+    # Python. uv is used because pip can only install the newest ones. numpy is no dependency of ours; pandas 1.5 needs 1.x.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: rp-ci-admin
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: rp-ci-admin
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -prp-ci-admin"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: rp-ci-admin
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Express
+          MSSQL_SA_PASSWORD: Rp-ci-admin-1
+        ports: ["1433:1433"]
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P Rp-ci-admin-1 -Q 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 40
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: rp-ci-admin
+        ports: ["1521:1521"]
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 10s --health-timeout 5s --health-retries 40
+    env:
+      RP_TEST_POSTGRES_URL: postgresql://postgres:rp-ci-admin@127.0.0.1:5432/postgres
+      RP_TEST_MYSQL_URL: mysql://root:rp-ci-admin@127.0.0.1:3306/
+      RP_TEST_MARIADB_URL: mysql://root:rp-ci-admin@127.0.0.1:3307/
+      RP_TEST_SQLSERVER_URL: sqlserver://sa:Rp-ci-admin-1@127.0.0.1:1433/master
+      RP_TEST_ORACLE_URL: oracle://system:rp-ci-admin@127.0.0.1:1521/FREEPDB1
+      RP_TEST_REQUIRE_SERVERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install the lowest allowed versions
+        run: |
+          python -m pip install uv
+          uv pip install --system --resolution lowest-direct -e ".[test,postgres,mysql,sqlserver,oracle,excel]" "numpy==1.26.4"
+          python -m pip list
+      - name: Test
+        run: python -m pytest -rs
+
+  sqlserver:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Express
+          MSSQL_SA_PASSWORD: Rp-ci-admin-1
+        ports: ["1433:1433"]
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P Rp-ci-admin-1 -Q 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 40
+    env:
+      RP_TEST_SQLSERVER_URL: sqlserver://sa:Rp-ci-admin-1@127.0.0.1:1433/master
+      RP_TEST_REQUIRE_SERVERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install with the driver
+        run: python -m pip install -e ".[test,sqlserver]"
+      - name: SQL Server tests
+        run: python -m pytest tests/test_sqlserver.py -rs
+
+  oracle:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: rp-ci-admin
+        ports: ["1521:1521"]
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 10s --health-timeout 5s --health-retries 40
+    env:
+      RP_TEST_ORACLE_URL: oracle://system:rp-ci-admin@127.0.0.1:1521/FREEPDB1
+      RP_TEST_REQUIRE_SERVERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install with the driver
+        run: python -m pip install -e ".[test,oracle]"
+      - name: Oracle tests
+        run: python -m pytest tests/test_oracle.py -rs

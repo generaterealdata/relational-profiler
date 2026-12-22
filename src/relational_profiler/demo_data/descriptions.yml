@@ -1,0 +1,59 @@
+# Descriptions of the demo shop. "relational-profiler demo" copies this file beside the documentation it writes.
+about: "A small online shop with made-up customers. Problems were planted in it on purpose."
+tables:
+  customers:
+    description: "Everyone who has an account in the shop"
+    columns:
+      customer_id: "Number of the customer"
+      name: "Full name"
+      email: "Used to sign in and for receipts"
+      city: ""
+      zip: "Postal code; text, because it can start with 0"
+      signup_date: "The day the account was made"
+      segment: "retail or trade"
+  employees:
+    description: "People who sell or manage"
+    columns:
+      employee_id: ""
+      name: ""
+      manager_id: "Who this person reports to; empty for the head"
+      hired_on: ""
+  order_items:
+    description: "One row per product in an order"
+    columns:
+      item_id: ""
+      order_id: ""
+      sku: ""
+      quantity: ""
+      unit_price: "Price of one piece on the day of the order"
+      line_total: "quantity times unit_price"
+  orders:
+    description: "One row per order, cancelled ones included"
+    columns:
+      order_id: ""
+      customer_id: ""
+      order_date: ""
+      status: "paid, shipped, refunded or cancelled"
+      sales_rep_id: "The employee who took the order"
+      total: "Sum of the order's items; 0 when it was cancelled"
+  payments:
+    description: "Money received for an order"
+    columns:
+      payment_id: ""
+      order_id: ""
+      amount: ""
+      paid_on: ""
+      method: ""
+  products:
+    description: "What the shop sells"
+    columns:
+      sku: "Product code; text, because it starts with zeros"
+      name: ""
+      category: ""
+      unit_price: "Price today"
+      warehouse_id: "Where the product is kept"
+  warehouses:
+    description: "Places where products are kept"
+    columns:
+      warehouse_id: ""
+      city: ""

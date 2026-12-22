@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relational-profiler"
+dynamic = ["version"]
+description = "Understand a whole database, not one table: find broken links and wrong totals, see charts and statistics, write documentation, compare runs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "GenerateRealData", email = "support@generaterealdata.com" }]
+keywords = ["data profiling", "data dictionary", "database documentation", "exploratory data analysis", "foreign keys", "orphans", "data quality", "er diagram", "duckdb", "csv", "parquet", "sqlite", "postgresql", "mysql", "mariadb", "sql server", "oracle"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
+# The lowest versions are the ones the CI job "lowest" runs every test with. Raise one here, and that job follows.
+# DuckDB before 1.5 cannot read SQLite files and SQL dumps (1.1) or the text columns of pandas 3 (1.2 to 1.4).
+dependencies = ["duckdb>=1.5", "pyyaml>=6"]
+
+[project.optional-dependencies]
+# pandas, Polars and pyarrow test DataFrames as input, openpyxl Excel files; the core never needs them.
+# pyarrow 14 is the first version whose tables DuckDB 1.5 can read.
+test = ["pytest>=7", "jsonschema>=4", "pandas>=1.5", "polars>=0.20", "pyarrow>=14", "openpyxl>=3.1"]
+# Database drivers, only needed for a database. All come as ready-made wheels: no compiler and no other installation.
+postgres = ["psycopg[binary]>=3.1"]
+# [rsa] adds the package MySQL 8's default login (caching_sha2_password) needs on a connection without TLS.
+mysql = ["PyMySQL[rsa]>=1.1"]
+# 2.4.8 is the first version with a time limit per connection instead of one for the whole process.
+sqlserver = ["pymssql>=2.4.8"]
+# Used in its "thin" mode, which needs no Oracle client.
+oracle = ["oracledb>=2.5"]
+# Excel workbooks (.xlsx): openpyxl, MIT licence. Only needed to profile Excel files.
+excel = ["openpyxl>=3.1"]
+
+[project.urls]
+Homepage = "https://www.generaterealdata.com/relational-profiler/"
+Documentation = "https://www.generaterealdata.com/relational-profiler/docs/"
+Source = "https://github.com/generaterealdata/relational-profiler"
+Issues = "https://github.com/generaterealdata/relational-profiler/issues"
+Changelog = "https://github.com/generaterealdata/relational-profiler/blob/main/CHANGELOG.md"
+
+[project.scripts]
+relational-profiler = "relational_profiler.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "relational_profiler.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+relational_profiler = ["demo_data/*.csv", "demo_data/README.txt", "demo_data/*.yml", "schema/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

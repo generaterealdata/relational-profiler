@@ -1,0 +1,23 @@
+relational-profiler
+Copyright 2026 GenerateRealData
+
+This product includes software developed by GenerateRealData
+(https://www.generaterealdata.com).
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The bundled demo dataset (src/relational_profiler/demo_data/) was made by this
+project's own script (scripts/make_demo_data.py) and is under the same licence.
+
+This package depends on DuckDB (https://duckdb.org), MIT License, and on PyYAML
+(https://pyyaml.org), MIT License, which are installed separately by pip and are
+not bundled here.
+
+Optional extras, installed separately by pip and not bundled here:
+- [postgres]: psycopg 3 (https://www.psycopg.org), GNU LGPL v3;
+- [mysql]: PyMySQL (https://github.com/PyMySQL/PyMySQL), MIT License, with its
+  [rsa] extra, cryptography (https://cryptography.io), Apache-2.0 or BSD-3-Clause;
+- [sqlserver]: pymssql (https://github.com/pymssql/pymssql), GNU LGPL v2.1;
+- [oracle]: python-oracledb (https://oracle.github.io/python-oracledb/), Universal
+  Permissive License 1.0 or Apache License 2.0, which also installs cryptography;
+- [excel]: openpyxl (https://openpyxl.readthedocs.io), MIT License.

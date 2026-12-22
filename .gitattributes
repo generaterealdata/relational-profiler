@@ -1,0 +1,7 @@
+# Text files are stored with LF; data and images are stored byte for byte (the demo CSVs are checked byte for
+# byte against scripts/make_demo_data.py, so a CRLF conversion on Windows must never touch them).
+* text=auto eol=lf
+*.csv -text
+*.png binary
+*.sqlite binary
+*.parquet binary

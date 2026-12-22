@@ -1,0 +1,61 @@
+customer_id,name,email,city,zip,signup_date,segment
+1,Hugo Lowry,hugo.lowry1@example.com,New York,10001,2025-02-07,retail
+2,Olive Hayes,olive.hayes2@example.com,Chicago,60601,2025-03-16,trade
+3,Ben Dalton,ben.dalton3@example.com,Seattle,98101,2025-04-22,trade
+4,Isla Osborne,isla.osborne4@example.com,Hoboken,07030,2025-05-29,trade
+5,Paul Keller,paul.keller5@example.com,Portland,04101,2025-07-05,trade
+6,Chloe Garner,chloe.garner6@example.com,Denver,80202,2025-08-11,retail
+7,Jack Coleman,jack.coleman7@example.com,Boston,02116,2025-09-17,trade
+8,Quinn Nolan,quinn.nolan8@example.com,Newark,07102,2025-10-24,retail
+9,Dan Jensen,dan.jensen9@example.com,Austin,78701,2025-11-30,retail
+10,Kara Fowler,kara.fowler10@example.com,Boston,02139,2025-01-11,trade
+11,Rosa Barker,rosa.barker11@example.com,New York,10001,2025-02-17,retail
+12,Ella Marsh,ella.marsh12@example.com,Chicago,60601,2025-03-26,retail
+13,Leo Irving,leo.irving13@example.com,Seattle,98101,2025-05-02,trade
+14,Sam Ellis,sam.ellis14@example.com,Hoboken,07030,2025-06-08,retail
+15,Finn Abbott,finn.abbott15@example.com,Portland,04101,2025-07-15,trade
+16,Maya Lowry,maya.lowry16@example.com,Denver,80202,2025-08-21,retail
+17,Tara Hayes,tara.hayes17@example.com,Boston,02116,2025-09-27,retail
+18,Grace Dalton,grace.dalton18@example.com,Newark,07102,2025-11-03,trade
+19,Noah Osborne,noah.osborne19@example.com,Austin,78701,2025-12-10,retail
+20,Ava Keller,ava.keller20@example.com,Boston,02139,2025-01-21,retail
+21,Hugo Garner,hugo.garner21@example.com,New York,10001,2025-02-27,retail
+22,Olive Coleman,olive.coleman22@example.com,Chicago,60601,2025-04-05,retail
+23,Ben Nolan,ben.nolan23@example.com,Seattle,98101,2025-05-12,trade
+24,Isla Jensen,isla.jensen24@example.com,Hoboken,07030,2025-06-18,trade
+25,Paul Fowler,paul.fowler25@example.com,Portland,04101,2025-07-25,retail
+26,Chloe Barker,chloe.barker26@example.com,Denver,80202,2025-08-31,trade
+27,Jack Marsh,jack.marsh27@example.com,Boston,02116,2025-10-07,trade
+28,Quinn Irving,quinn.irving28@example.com,Newark,07102,2025-11-13,retail
+29,Dan Ellis,dan.ellis29@example.com,Austin,78701,2025-12-20,trade
+30,Kara Abbott,kara.abbott30@example.com,Boston,02139,2025-01-31,trade
+31,Rosa Lowry,rosa.lowry31@example.com,New York,10001,2025-03-09,retail
+32,Ella Hayes,ella.hayes32@example.com,Chicago,60601,2025-04-15,trade
+33,Leo Dalton,leo.dalton33@example.com,Tacoma,98101,2025-05-22,trade
+34,Sam Osborne,sam.osborne34@example.com,Hoboken,07030,2025-06-28,retail
+35,Finn Keller,finn.keller35@example.com,Portland,04101,2025-08-04,retail
+36,Maya Garner,maya.garner36@example.com,Denver,80202,2025-09-10,trade
+37,Tara Coleman,tara.coleman37@example.com,Boston,02116,2025-10-17,retail
+38,Grace Nolan,grace.nolan38@example.com,Newark,07102,2025-11-23,retail
+39,Noah Jensen,noah.jensen39@example.com,Austin,78701,2025-01-04,trade
+40,Ava Fowler,ava.fowler40@example.com,Boston,02139,2025-02-10,trade
+41,Hugo Barker,hugo.barker41@example.com,New York,10001,2025-03-19,retail
+42,Olive Marsh,olive.marsh42@example.com,Chicago,60601,2025-04-25,retail
+43,Ben Irving,ben.irving43@example.com,Seattle,98101,2025-06-01,trade
+44,Isla Ellis,isla.ellis44@example.com,Hoboken,07030,2025-07-08,retail
+45,Paul Abbott,paul.abbott45@example.com,Portland,04101,2025-08-14,retail
+46,Chloe Lowry,chloe.lowry46@example.com,Denver,80202,2025-09-20,trade
+47,Jack Hayes,jack.hayes47@example.com,Boston,02116,2025-10-27,trade
+48,Quinn Dalton,quinn.dalton48@example.com,Newark,07102,2025-12-03,retail
+49,Dan Osborne,dan.osborne49@example.com,Austin,78701,2025-01-14,trade
+50,Kara Keller,kara.keller50@example.com,Boston,02139,2025-02-20,trade
+51,Rosa Garner,rosa.garner51@example.com,New York,10001,2025-03-29,retail
+52,Ella Coleman,ella.coleman52@example.com,Chicago,60601,2025-05-05,retail
+53,Leo Nolan,leo.nolan53@example.com,Seattle,98101,2025-06-11,retail
+54,Sam Jensen,sam.jensen54@example.com,Hoboken,07030,2025-07-18,retail
+55,Finn Fowler,finn.fowler55@example.com,Portland,04101,2025-08-24,retail
+56,Maya Barker,maya.barker56@example.com,Denver,80202,2025-09-30,retail
+57,Tara Marsh,tara.marsh57@example.com,Boston,02116,2025-11-06,trade
+58,Sam Ellsi,sam.ellis14@example.com,Hoboken,07030,2025-12-13,retail
+59,Noah Ellis,noah.ellis59@example.com,Austin,78701,2025-01-24,retail
+60,Ava Abbott,ava.abbott60@example.com,Boston,02139,2025-03-02,retail

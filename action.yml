@@ -1,0 +1,98 @@
+name: relational-profiler
+description: Profile the tables in a folder, file or database and fail the job on orphan rows or other problems you name.
+author: GenerateRealData
+branding:
+  icon: database
+  color: blue
+
+inputs:
+  path:
+    description: Folder or file to profile (CSV, Parquet, JSON, Excel, SQLite, SQL dump...), relative to the repository root. Leave empty when url-env is set.
+    required: false
+    default: ""
+  url-env:
+    description: Name of an environment variable that holds a database URL (set it from a secret). The URL is never printed.
+    required: false
+    default: ""
+  fail-on:
+    description: What fails the job, comma-separated (orphans, totals, not-checked, dates, pii, rules, duplicates, checks). Empty never fails.
+    required: false
+    default: orphans
+  baseline:
+    description: An earlier report.json; only problems that are new since then fail the job.
+    required: false
+    default: ""
+  mask-pii:
+    description: Hide the values of personal-data columns in the report and the summary. On by default, because the job summary and the uploaded report can be public. Set it to false to show them.
+    required: false
+    default: "true"
+  args:
+    description: More options for `relational-profiler profile`, separated by spaces (no quoting), e.g. "--no-values --sample 100000".
+    required: false
+    default: ""
+  out-dir:
+    description: Folder for report.html, report.json and summary.md.
+    required: false
+    default: relational-profiler-report
+  extras:
+    description: Optional extras to install, comma-separated (postgres, mysql, sqlserver, oracle, excel).
+    required: false
+    default: ""
+  python-version:
+    description: Python version to run with.
+    required: false
+    default: "3.12"
+
+outputs:
+  report:
+    description: Path of the HTML report.
+    value: ${{ steps.profile.outputs.report }}
+  json:
+    description: Path of the JSON report.
+    value: ${{ steps.profile.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install relational-profiler
+      shell: bash
+      env:
+        RP_ACTION_PATH: ${{ github.action_path }}
+        RP_EXTRAS: ${{ inputs.extras }}
+      run: |
+        spec="$RP_ACTION_PATH"
+        if [ -n "$RP_EXTRAS" ]; then spec="$spec[$RP_EXTRAS]"; fi
+        python -m pip install --disable-pip-version-check --quiet "$spec"
+
+    - name: Profile
+      id: profile
+      shell: bash
+      env:
+        RP_PATH: ${{ inputs.path }}
+        RP_URL_ENV: ${{ inputs.url-env }}
+        RP_FAIL_ON: ${{ inputs.fail-on }}
+        RP_BASELINE: ${{ inputs.baseline }}
+        RP_MASK_PII: ${{ inputs.mask-pii }}
+        RP_ARGS: ${{ inputs.args }}
+        RP_OUT: ${{ inputs.out-dir }}
+      run: |
+        mkdir -p "$RP_OUT"
+        cmd=(relational-profiler profile)
+        if [ -n "$RP_URL_ENV" ]; then cmd+=(--url-env "$RP_URL_ENV"); else cmd+=("$RP_PATH"); fi
+        cmd+=(--out "$RP_OUT/report.html" --json "$RP_OUT/report.json" --markdown "$RP_OUT/summary.md")
+        if [ -n "$RP_FAIL_ON" ]; then cmd+=(--fail-on "$RP_FAIL_ON"); fi
+        if [ -n "$RP_BASELINE" ]; then cmd+=(--baseline "$RP_BASELINE"); fi
+        if [ "$RP_MASK_PII" != "false" ]; then cmd+=(--mask-pii); fi
+        if [ -n "$RP_ARGS" ]; then read -r -a extra <<< "$RP_ARGS"; cmd+=("${extra[@]}"); fi
+        echo "report=$RP_OUT/report.html" >> "$GITHUB_OUTPUT"
+        echo "json=$RP_OUT/report.json" >> "$GITHUB_OUTPUT"
+        set +e
+        "${cmd[@]}"
+        status=$?
+        set -e
+        if [ -f "$RP_OUT/summary.md" ]; then cat "$RP_OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+        exit $status
