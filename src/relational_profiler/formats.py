@@ -23,6 +23,7 @@ import datetime as _dt
 import gzip
 import json
 import re
+import unicodedata
 import zipfile
 from pathlib import Path
 
@@ -795,6 +796,7 @@ def add_dump(db: Database, paths: list[Path], tmp: Path) -> None:
 
 def extension_kind(filename: str) -> tuple[str, str] | None:
     """(stem, format) for the formats of this module."""
+    filename = unicodedata.normalize("NFC", filename)  # as in strip_ext
     low = filename.lower()
     for exts, fmt in ((JSONL_EXTS, "jsonl"), (JSON_EXTS, "json"), (EXCEL_EXTS, "excel"), (ZIP_EXTS, "zip"),
                       (SQL_EXTS, "sql"), (DUCKDB_EXTS, "duckdb")):

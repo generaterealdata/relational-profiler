@@ -30,6 +30,16 @@ The tests without a database server take about three minutes. Tests that need a 
 (`tests/test_oracle.py`) are skipped with a message when no server is available. CI
 runs them against service containers and sets `RP_TEST_REQUIRE_SERVERS=1`, so a missing server fails instead.
 
+Most people install the package without a database driver, and an environment that has the drivers hides mistakes that only
+they would see. So before you send a change, run the whole suite once more in a second environment that has only `[test]`,
+like the CI job `test`:
+
+```
+python -m venv venv/plain
+venv/plain/bin/python -m pip install -e ".[test]"      # Windows: venv\plain\Scripts\python.exe
+venv/plain/bin/python -m pytest
+```
+
 The rules for tests:
 
 - every finding the profiler can report has a planted case that it must find, and a trap (a pattern that looks
@@ -77,8 +87,9 @@ SHA-512 against nuget.org's published hash, and make a venv from its `tools/pyth
 
 Note: on Python 3.10 pip installs DuckDB 1.5, which is older than the DuckDB 2.x of newer Pythons; both must pass.
 
-The lowest versions in `pyproject.toml` are tested too: the CI job `lowest` installs exactly those. To do the same here, in a
-new environment with Python 3.10 (numpy 1 is what pandas 1.5 needs):
+The lowest versions in `pyproject.toml` are tested too: the CI job `lowest` installs exactly those, and the jobs `sqlserver`
+and `oracle` have one entry each for the lowest version of their driver. To do the same here, in a new environment with
+Python 3.10 (numpy 1 is what pandas 1.5 needs):
 
 ```
 python -m pip install uv

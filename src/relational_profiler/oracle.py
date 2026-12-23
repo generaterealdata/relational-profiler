@@ -27,8 +27,6 @@ class Oracle(Server):
     kind = "oracle"
 
     def __init__(self, u, opts):
-        self.oracledb = driver("oracledb", "Oracle", "oracle")
-        self.errors = (self.oracledb.Error, TimeUp)
         self.seconds, self.opts = opts.timeout, opts
         sid = u.options.get("sid")
         service = None if sid else u.options.get("service_name") or u.database
@@ -37,6 +35,8 @@ class Oracle(Server):
         self._how = dict(user=u.user, password=u.password, host=u.host, port=u.port or 1521, service_name=service, sid=sid,
                          tcp_connect_timeout=15, program="relational-profiler",
                          protocol=u.options.get("protocol", "tcp"))
+        self.oracledb = driver("oracledb", "Oracle", "oracle")
+        self.errors = (self.oracledb.Error, TimeUp)
         self._connect()
         self.server = f"Oracle {self.con.version}"
         self.database, self.default_schema = self.one(

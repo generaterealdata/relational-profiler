@@ -21,6 +21,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -289,6 +290,9 @@ def connect(folder: Path | None = None) -> duckdb.DuckDBPyConnection:
 
 
 def strip_ext(filename: str) -> tuple[str, str] | None:
+    """(table name, csv or parquet), or None. macOS can store an accented letter as two characters; the name uses one,
+    as people type it."""
+    filename = unicodedata.normalize("NFC", filename)
     low = filename.lower()
     for ext in CSV_EXTS:
         if low.endswith(ext):
@@ -469,6 +473,8 @@ def _load_folder(db: Database, folder: Path, tmp: Path) -> None:
     entries = sorted(folder.iterdir(), key=lambda e: e.name.lower())
     sizes = [_input_bytes(e) for e in entries]
     for i, entry in enumerate(entries):
+        if entry.name.startswith("._"):  # what macOS keeps beside each file on a network or USB drive; not data
+            continue
         if db.read.progress:
             db.read.progress.part(sum(sizes[:i]), sum(sizes), entry.name, sizes[i])
         if entry.is_dir():
@@ -549,7 +555,7 @@ def _add_subfolder(db: Database, folder: Path) -> None:
                                                                  f"than the {len(chosen)} {fmt} files were left out"})
     hive = any("=" in part for p in chosen for part in p.relative_to(folder).parts[:-1])
     listing = "[" + ", ".join(ql(str(p)) for p in chosen) + "]"
-    name = unique_table_name(db, folder.name, folder.name + "/")
+    name = unique_table_name(db, unicodedata.normalize("NFC", folder.name), folder.name + "/")
     parts = []
     for p in chosen:
         for part in p.relative_to(folder).parts[:-1]:

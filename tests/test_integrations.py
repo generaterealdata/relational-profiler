@@ -33,6 +33,19 @@ def test_action_inputs_and_command():
     assert opts <= known, opts - known
 
 
+def test_every_lowest_version_is_tested_in_ci():
+    """The jobs that install the lowest versions together cover every extra, and a missing server fails its job."""
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))["jobs"]
+    extras = (ROOT / "pyproject.toml").read_text(encoding="utf-8").split("[project.optional-dependencies]\n")[1].split("\n[")[0]
+    covered = set()
+    for job in jobs.values():
+        for step in job["steps"]:
+            for names in re.findall(r'lowest-direct -e "\.\[([a-z,]+)\]"', step.get("run", "")):
+                covered |= set(names.split(","))
+        assert not job.get("services") or job["env"]["RP_TEST_REQUIRE_SERVERS"] == "1"
+    assert covered == set(re.findall(r"^(\w+) = ", extras, re.M))
+
+
 def test_pre_commit_hook_runs(folder, tmp_path, monkeypatch, capsys):
     hooks = yaml.safe_load((ROOT / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
     hook = hooks[0]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from .dbsource import is_url
@@ -115,11 +116,16 @@ def file_names(tables: list[str]) -> dict[str, str]:
         if base.split(".")[0].lower() in _RESERVED:
             base = "_" + base
         name, i = base, 2
-        while name.casefold() in used:
+        while _same_file(name) in used:
             name, i = f"{base}~{i}", i + 1
-        used.add(name.casefold())
+        used.add(_same_file(name))
         out[t] = name
     return out
+
+
+def _same_file(name: str) -> str:
+    """Equal for two names that some systems keep as one file: only the case differs, or how an accent is stored."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
 
 
 def _may_replace(path: Path) -> bool:
@@ -138,8 +144,8 @@ def _check_replace(paths: list[Path]) -> None:
 
 def _remove_old(folder: Path, keep: set[str], formats: tuple[str, ...]) -> list[str]:
     """Delete the pages of tables that are gone; only pages this tool wrote, in the formats written now."""
-    kept, ends = {k.casefold() for k in keep}, [".html" if f == "html" else ".md" for f in formats]
-    gone = [p for end in ends for p in sorted(folder.glob("*" + end)) if p.name.casefold() not in kept and _may_replace(p)]
+    kept, ends = {_same_file(k) for k in keep}, [".html" if f == "html" else ".md" for f in formats]
+    gone = [p for end in ends for p in sorted(folder.glob("*" + end)) if _same_file(p.name) not in kept and _may_replace(p)]
     for p in gone:
         p.unlink()
     return list(dict.fromkeys(p.stem for p in gone))

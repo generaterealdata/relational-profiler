@@ -126,7 +126,8 @@ def only_select(sql: str) -> str:
 
 class Server:
     """What every engine offers. A subclass sets errors (its driver's exceptions), server (name and version),
-    database and default_schema, and fills in the queries."""
+    database and default_schema, and fills in the queries. It reads the URL before it loads its driver, so a mistake in
+    the URL is reported without anything to install."""
 
     kind = ""
     errors: tuple = ()
@@ -226,8 +227,6 @@ class Postgres(Server):
     kind = "postgresql"
 
     def __init__(self, u, opts):
-        psycopg = driver("psycopg", "PostgreSQL", "postgres")
-        self.errors = (psycopg.Error,)
         ms = int(opts.timeout * 1000)
         kw = dict(host=u.host, port=u.port or 5432, user=u.user, password=u.password, dbname=u.database,
                   connect_timeout=15, application_name="relational-profiler",
@@ -235,6 +234,8 @@ class Postgres(Server):
                           f"-c lock_timeout={min(ms, 10000)} -c idle_in_transaction_session_timeout={ms * 2}")
         if "sslmode" in u.options:
             kw["sslmode"] = u.options["sslmode"]
+        psycopg = driver("psycopg", "PostgreSQL", "postgres")
+        self.errors = (psycopg.Error,)
         self.con = psycopg.connect(**{k: v for k, v in kw.items() if v is not None}, autocommit=False)
         self.con.read_only = True  # BEGIN READ ONLY
         self.server = "PostgreSQL " + self.one("SHOW server_version")[0]
@@ -346,15 +347,15 @@ class MySQL(Server):
     kind = "mysql"
 
     def __init__(self, u, opts):
-        pymysql = driver("pymysql", "MySQL / MariaDB", "mysql")
-        from pymysql.cursors import SSCursor
-
-        self.errors = (pymysql.Error,)
         kw = dict(host=u.host, port=u.port or 3306, user=u.user, password=u.password or "", database=u.database,
                   connect_timeout=15, read_timeout=opts.timeout + 30, charset="utf8mb4", autocommit=True,
                   program_name="relational-profiler")
         if u.options.get("ssl") in ("true", "1", "required"):
             kw["ssl"] = {}
+        pymysql = driver("pymysql", "MySQL / MariaDB", "mysql")
+        from pymysql.cursors import SSCursor
+
+        self.errors = (pymysql.Error,)
         self.con = pymysql.connect(**{k: v for k, v in kw.items() if v is not None})
         self.SS = SSCursor
         version = self.one("SELECT VERSION()")[0]

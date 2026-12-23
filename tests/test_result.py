@@ -132,6 +132,8 @@ def test_report_name_is_never_the_home_folder(tmp_path, monkeypatch):
     assert source_name(d) == "jane.doe"  # any other folder
     monkeypatch.setattr("pathlib.Path.home", lambda: d.parent)
     assert source_name(d) == "data"
+    monkeypatch.setattr("pathlib.Path.home", lambda: d / ".." / "data" / "..")  # the same folder, written in another way
+    assert source_name(d) == "data"
 
 
 def test_report_name(tmp_path):

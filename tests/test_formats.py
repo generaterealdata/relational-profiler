@@ -3,6 +3,7 @@
 import csv
 import gzip
 import json
+import unicodedata
 import zipfile
 
 import duckdb
@@ -103,6 +104,22 @@ def test_excel_sheets(tmp_path):
     assert {c["name"]: c["type"] for c in t["customers"]["columns"]}["joined"] == "date"
     assert _orphans(p, "orders.customer_id -> customers.customer_id") == 1
     assert any("[notes]" in s["file"] for s in p.data["skipped"])
+
+
+# ------------------------------------------------------------------ files that come from a Mac
+
+def test_files_from_a_mac(folder):
+    """An accent stored as a character of its own (as macOS may do) still matches the links file, and the ._ files that
+    macOS leaves on network and USB drives are not tables."""
+    name = "k\u00f6pfe"
+    write_csv(folder, unicodedata.normalize("NFD", name), ["kopf_id"], [[str(i)] for i in range(1, 11)])
+    write_csv(folder, "orders", ["order_id", "x"], [[str(i), str(i % 10 + 1)] for i in range(1, 30)] + [["30", "55"]])
+    (folder / "._orders.csv").write_bytes(b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ")
+    (folder / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+    (folder / "relational-profiler.yml").write_text(f"links:\n  accept:\n    - orders.x -> {name}.kopf_id\n", encoding="utf-8")
+    p = profile(folder)
+    assert sorted(t["name"] for t in p.data["tables"]) == [name, "orders"] and not p.data["skipped"]
+    assert _orphans(p, f"orders.x -> {name}.kopf_id") == 1
 
 
 # ------------------------------------------------------------------ zip, sub-folders, partitions

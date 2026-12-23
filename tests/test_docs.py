@@ -3,6 +3,7 @@
 import html
 import json
 import re
+import unicodedata
 
 import pytest
 import yaml
@@ -372,6 +373,18 @@ def test_file_names_work_everywhere():
     assert len({n.casefold() for n in names.values()}) == len(names)
     assert names["CON"] == "_CON" and names["Köln"] == "Köln" and names["sales.orders"] == "sales.orders"
     assert names[".."] == "table" and all(len(n) < 120 and not re.search(r'[<>:"/\\|?*]', n) for n in names.values())
+
+
+def test_accents_stored_in_two_ways_are_one_file(tmp_path):
+    """macOS can give a file name back with the accent as a character of its own: the page is still the page."""
+    one, two = unicodedata.normalize("NFC", "K\u00f6ln"), unicodedata.normalize("NFD", "K\u00f6ln")
+    assert one != two and len({unicodedata.normalize("NFC", n) for n in file_names([one, two]).values()}) == 2
+    (tmp_path / "s.sql").write_text(f'CREATE TABLE "{one}" (id int PRIMARY KEY);\nCREATE TABLE b (b_id int);', encoding="utf-8")
+    out = tmp_path / "docs"
+    write_docs(tmp_path / "s.sql", out)
+    (out / "tables" / f"{one}.html").rename(out / "tables" / f"{two}.html")
+    x = write_docs(tmp_path / "s.sql", out)
+    assert x.removed == [] and {unicodedata.normalize("NFC", p.name) for p in (out / "tables").iterdir()} == {f"{one}.html", "b.html"}
 
 
 def test_someone_elses_index_is_never_replaced(schema, tmp_path):

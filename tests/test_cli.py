@@ -171,7 +171,7 @@ def test_open_shows_the_page(folder, tmp_path, capsys, monkeypatch):
     import webbrowser
 
     opened = []
-    monkeypatch.setattr(webbrowser, "open", opened.append)
+    monkeypatch.setattr(webbrowser, "open", lambda url: not opened.append(url))
     monkeypatch.chdir(tmp_path)
     data(folder)
     runs = [(["profile", str(folder), "--open"], "report.html"),
@@ -184,6 +184,9 @@ def test_open_shows_the_page(folder, tmp_path, capsys, monkeypatch):
         assert main(args) == 0
         assert opened.pop() == (tmp_path / page).resolve().as_uri() and not opened
         assert "in your browser." in capsys.readouterr().out or "-q" in args
+    monkeypatch.setattr(webbrowser, "open", lambda url: False)  # a server without a screen
+    assert main(["explore", str(folder), "--open"]) == 0
+    assert "No browser could be started here. Open explore.html" in capsys.readouterr().out
     assert main(["docs", str(folder), "--format", "markdown", "--open"]) == 2
     assert "--open shows the HTML pages" in capsys.readouterr().err and not opened
 

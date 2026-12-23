@@ -363,13 +363,14 @@ def _closing(d: dict | None = None, *, shown: int = 0, see: str = "") -> list[st
 
 
 def _open_page(path, wanted: bool) -> str:
-    """The last line, naming the page; with --open the browser shows it."""
+    """The last line, naming the page; with --open the browser shows it, if there is one."""
     if not wanted:
         return f"Open {path} in your browser to see more."
     import webbrowser
 
-    webbrowser.open(Path(path).resolve().as_uri())
-    return f"Opened {path} in your browser."
+    if webbrowser.open(Path(path).resolve().as_uri()):
+        return f"Opened {path} in your browser."
+    return f"No browser could be started here. Open {path} in your browser to see more."
 
 
 def _baseline_lines(b: dict) -> list[str]:

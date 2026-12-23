@@ -9,10 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:  # a new push stops the older run of the same branch
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     # Files and SQLite on every supported Python; Windows and macOS on the oldest and newest.
-    # (The database tests skip here: no servers in this job.)
+    # No add-ons are installed, as for most users: no database driver. The tests that need a server skip here.
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,6 +38,7 @@ jobs:
       - name: Test
         run: python -m pytest -rs
       - name: Demo runs
+        if: ${{ !cancelled() }}  # also when a test failed
         run: relational-profiler demo --out-dir demo-out
 
   action:
@@ -98,8 +103,9 @@ jobs:
         run: python -m pytest tests/test_databases.py tests/test_sampling.py -rs
 
   lowest:
-    # Every lower bound in pyproject.toml is a promise: here all tests run with exactly those versions, on the oldest
+    # Every lower bound in pyproject.toml is a promise: here the tests run with exactly those versions, on the oldest
     # Python. uv is used because pip can only install the newest ones. numpy is no dependency of ours; pandas 1.5 needs 1.x.
+    # The lowest SQL Server and Oracle drivers are tested in the jobs of those two: five servers do not fit on one runner.
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -126,30 +132,10 @@ jobs:
         options: >-
           --health-cmd "healthcheck.sh --connect --innodb_initialized"
           --health-interval 5s --health-timeout 5s --health-retries 30
-      sqlserver:
-        image: mcr.microsoft.com/mssql/server:2022-latest
-        env:
-          ACCEPT_EULA: "Y"
-          MSSQL_PID: Express
-          MSSQL_SA_PASSWORD: Rp-ci-admin-1
-        ports: ["1433:1433"]
-        options: >-
-          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P Rp-ci-admin-1 -Q 'SELECT 1'"
-          --health-interval 5s --health-timeout 5s --health-retries 40
-      oracle:
-        image: gvenzl/oracle-free:23-slim-faststart
-        env:
-          ORACLE_PASSWORD: rp-ci-admin
-        ports: ["1521:1521"]
-        options: >-
-          --health-cmd healthcheck.sh
-          --health-interval 10s --health-timeout 5s --health-retries 40
     env:
       RP_TEST_POSTGRES_URL: postgresql://postgres:rp-ci-admin@127.0.0.1:5432/postgres
       RP_TEST_MYSQL_URL: mysql://root:rp-ci-admin@127.0.0.1:3306/
       RP_TEST_MARIADB_URL: mysql://root:rp-ci-admin@127.0.0.1:3307/
-      RP_TEST_SQLSERVER_URL: sqlserver://sa:Rp-ci-admin-1@127.0.0.1:1433/master
-      RP_TEST_ORACLE_URL: oracle://system:rp-ci-admin@127.0.0.1:1521/FREEPDB1
       RP_TEST_REQUIRE_SERVERS: "1"
     steps:
       - uses: actions/checkout@v4
@@ -159,10 +145,10 @@ jobs:
       - name: Install the lowest allowed versions
         run: |
           python -m pip install uv
-          uv pip install --system --resolution lowest-direct -e ".[test,postgres,mysql,sqlserver,oracle,excel]" "numpy==1.26.4"
+          uv pip install --system --resolution lowest-direct -e ".[test,postgres,mysql,excel]" "numpy==1.26.4"
           python -m pip list
       - name: Test
-        run: python -m pytest -rs
+        run: python -m pytest -rs --ignore=tests/test_sqlserver.py --ignore=tests/test_oracle.py
 
   sqlserver:
     runs-on: ubuntu-latest
@@ -170,6 +156,9 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.14"]
+        versions: [newest]
+        include:
+          - {python-version: "3.10", versions: lowest}  # the lowest versions allowed in pyproject.toml
     services:
       sqlserver:
         image: mcr.microsoft.com/mssql/server:2022-latest
@@ -190,7 +179,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install with the driver
+        if: matrix.versions == 'newest'
         run: python -m pip install -e ".[test,sqlserver]"
+      - name: Install the lowest allowed versions
+        if: matrix.versions == 'lowest'
+        run: |
+          python -m pip install uv
+          uv pip install --system --resolution lowest-direct -e ".[test,sqlserver]" "numpy==1.26.4"
+          python -m pip list
       - name: SQL Server tests
         run: python -m pytest tests/test_sqlserver.py -rs
 
@@ -200,6 +196,9 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.14"]
+        versions: [newest]
+        include:
+          - {python-version: "3.10", versions: lowest}  # the lowest versions allowed in pyproject.toml
     services:
       oracle:
         image: gvenzl/oracle-free:23-slim-faststart
@@ -218,6 +217,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install with the driver
+        if: matrix.versions == 'newest'
         run: python -m pip install -e ".[test,oracle]"
+      - name: Install the lowest allowed versions
+        if: matrix.versions == 'lowest'
+        run: |
+          python -m pip install uv
+          uv pip install --system --resolution lowest-direct -e ".[test,oracle]" "numpy==1.26.4"
+          python -m pip list
       - name: Oracle tests
         run: python -m pytest tests/test_oracle.py -rs

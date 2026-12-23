@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import socket
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
@@ -475,6 +476,50 @@ def test_missing_driver_says_how_to_install(monkeypatch):
         open_server("mssql://u:p@127.0.0.1:1/db", DbOptions())
     with pytest.raises(InputError, match=r'pip install "relational-profiler\[oracle\]"'):
         open_server("oracle://u:p@127.0.0.1:1/db", DbOptions())
+
+
+@pytest.mark.parametrize("url, said", [
+    ("postgresql://u:p@h:55x/db", "port"), ("mysql://u:p@h:55x/db", "port"), ("sqlserver://u:p@h:55x/db", "port"),
+    ("oracle://u:p@h:55x/db", "port"), ("oracle://u:p@h:1521", "needs the service name")])
+def test_a_wrong_url_is_reported_without_a_driver(url, said, monkeypatch, capsys):
+    for module in ("psycopg", "pymysql", "pymssql", "oracledb"):
+        monkeypatch.setitem(sys.modules, module, None)  # as if it was not installed
+    with pytest.raises(InputError, match=said):
+        open_server(url, DbOptions())
+    assert main(["profile", url]) == 2
+    err = capsys.readouterr().err
+    assert said in err and "pip install" not in err
+
+
+@pytest.mark.parametrize("url", ["postgresql://u@h/db", "mysql://u@h/db", "sqlserver://u@h/db", "oracle://u@h/db"])
+def test_the_url_is_read_before_the_driver_is_loaded(url, monkeypatch):
+    """Whatever an engine checks in the URL, it checks first."""
+    from relational_profiler import oracle, servers, sqlserver
+
+    class Loaded(Exception):
+        pass
+
+    def loading(*a):
+        raise Loaded
+
+    read = set()
+
+    class Watched:
+        def __init__(self, u):
+            self.u = u
+
+        def __getattr__(self, name):
+            read.add(name)
+            return getattr(self.u, name)
+
+    for module in (servers, sqlserver, oracle):
+        monkeypatch.setattr(module, "driver", loading)
+    u = parse_url(url)
+    engine = {"postgresql": servers.Postgres, "mysql": servers.MySQL, "sqlserver": sqlserver.SQLServer,
+              "oracle": oracle.Oracle}[u.engine]
+    with pytest.raises(Loaded):
+        engine(Watched(u), DbOptions())
+    assert {"host", "port", "user", "password", "database", "options"} <= read
 
 
 def test_the_random_share_is_raised_until_enough_rows_come_back():

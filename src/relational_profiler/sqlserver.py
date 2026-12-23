@@ -35,8 +35,6 @@ class SQLServer(Server):
     kind = "sqlserver"
 
     def __init__(self, u, opts):
-        self.pymssql = driver("pymssql", "SQL Server", "sqlserver")
-        self.errors = (self.pymssql.Error, TimeUp)
         self.seconds = opts.timeout
         host = u.host + (f"\\{u.options['instance']}" if u.options.get("instance") else "")
         self._how = dict(server=host, port=str(u.port or 1433), user=u.user, password=u.password or "",
@@ -46,6 +44,8 @@ class SQLServer(Server):
                              u.options.get("encrypt", "request"), u.options.get("encrypt", "request")))
         if u.options.get("instance") and not u.port:
             del self._how["port"]  # the server's browser service knows it
+        self.pymssql = driver("pymssql", "SQL Server", "sqlserver")
+        self.errors = (self.pymssql.Error, TimeUp)
         self.isolation = "READ UNCOMMITTED"
         self._connect()
         snapshot, versions = self.one("SELECT snapshot_isolation_state, is_read_committed_snapshot_on FROM sys.databases "

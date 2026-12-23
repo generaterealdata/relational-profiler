@@ -605,6 +605,13 @@ def source_info(s: Session) -> dict:
     return {"name": s.name or name, "path": path, "kind": db.kind, "server": db.server}
 
 
+def _is_home(folder: Path) -> bool:
+    try:
+        return folder.samefile(Path.home())  # also through a link, or written in other capitals
+    except (OSError, RuntimeError):
+        return False
+
+
 def source_name(path) -> str:
     """The name the report is titled with: the folder or file name, or the parent folder's name when the folder
     name says nothing (`sakila/csv` -> `sakila`), but never the name of the user's home folder."""
@@ -614,7 +621,7 @@ def source_name(path) -> str:
     except OSError:
         pass
     name = p.name or str(p)
-    if p.is_dir() and name.lower() in GENERIC_FOLDER_NAMES and p.parent.name and p.parent != Path.home():
+    if p.is_dir() and name.lower() in GENERIC_FOLDER_NAMES and p.parent.name and not _is_home(p.parent):
         return p.parent.name
     return name
 
