@@ -1,0 +1,85 @@
+name: release
+
+# A tag such as v0.1.0 builds, checks and publishes that version. Started by hand, it only builds and checks.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}  # each job names what it needs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel and the sdist
+        run: |
+          python -m pip install build twine
+          python -m build
+      - name: Check the metadata and the README
+        run: python -m twine check --strict dist/*
+      - name: Check the tag, the version and the files inside
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: python scripts/check_packages.py dist --tag="$TAG" --notes notes.md
+      - name: Install the wheel in a clean environment and run the demo
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/clean/bin/python" -m pip check
+          cd "$RUNNER_TEMP"
+          clean/bin/relational-profiler --version
+          clean/bin/relational-profiler demo --out-dir demo-out
+          test -s demo-out/report.html && test -s demo-out/explore.html && test -s demo-out/docs/index.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+
+  publish:
+    # PyPI trusts this workflow file itself ("trusted publishing"), so no password or token is stored anywhere.
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')  # never when started by hand
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  release:
+    # With the token of the workflow, so the release is made by github-actions.
+    needs: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist/
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "relational-profiler $TAG" --notes-file notes.md
