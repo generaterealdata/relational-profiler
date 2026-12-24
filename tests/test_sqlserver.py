@@ -20,8 +20,9 @@ from relational_profiler.loader import InputError
 
 import test_sampling
 from test_databases import (PASSWORD, _check_shop, _reader_url, admin_url, check_documentation_and_charts,
-                            check_password_never_shown, no_server)
+                            check_password_never_shown, check_text_dates, no_server, text_date_tables)
 from test_result import schema
+from test_sql_rows import check_counts, mixed_date_tables
 from test_sampling import (test_composite_orphans_found_when_the_parent_is_sampled,  # noqa: F401 - run here too
                            test_orphans_found_when_the_parent_is_sampled, test_orphans_out_with_a_sampled_parent,
                            test_parent_key_without_an_index_is_not_scanned, test_random_sample,
@@ -225,6 +226,37 @@ def test_every_sql_in_the_report_runs_on_the_server(ms, admin):
     finally:
         con.close()
     assert next(c for c in d["checks"] if c["kind"] == "matches")["sql"] is None  # it has no regular expressions
+
+
+def test_text_dates(admin):
+    db = admin.database(text_date_tables(zone="DATETIMEOFFSET", time="DATETIME2"))
+    con = admin.connect(db["db"])
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        check_text_dates(db["url"], run)
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("time, time_as", [("DATETIME2", "'{}'"), ("DATETIMEOFFSET", "'{} +00:00'")])
+def test_the_sql_lists_the_counted_rows(admin, date_config, time, time_as):
+    db = admin.database(mixed_date_tables(time, time_as=time_as))
+    con = admin.connect(db["db"])
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        check_counts(profile(db["url"], config=date_config), run)
+    finally:
+        con.close()
 
 
 def test_password_never_shown(ms, tmp_path, capsys, monkeypatch):

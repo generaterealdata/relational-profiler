@@ -10,8 +10,10 @@ writes. A run that tried to write anything on the server would fail.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -27,6 +29,7 @@ from relational_profiler.dbsource import DbOptions, open_server, parse_url, reda
 from relational_profiler.loader import InputError
 
 from test_result import schema
+from test_sql_rows import check_counts, mixed_date_tables
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {"postgresql": "RP_TEST_POSTGRES_URL", "mysql": "RP_TEST_MYSQL_URL", "mariadb": "RP_TEST_MARIADB_URL",
@@ -339,6 +342,203 @@ def test_reader_without_any_write_right_can_profile(pg, my):
             with pytest.raises(pymysql.Error, match="(?i)denied"):
                 cur.execute("INSERT INTO products VALUES ('x', 'y')")
     finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- dates kept in text columns, on every engine
+
+TEXT_DATES = {"1": "%Y-%m-%d", "2": "%Y-%m-%d %H:%M:%S", "3": "%Y-%m-%dT%H:%M", "4": "%d.%m.%Y", "5": "%m/%d/%Y", "6": "%d/%m/%Y %H:%M",
+              "7": "%Y-%m-%dT%H:%M+02:00", "8": "%Y-%m-%d %H:%M:%SZ"}
+
+
+def text_date_tables(varchar: str = "VARCHAR(40)", prefix: str = "", date: str = "'{}'", zone: str = "", time: str = "TIMESTAMP",
+                     stamp: str = "'{}'") -> list[str]:
+    """Statements for customers1 and orders1 (dates as 2025-03-14), customers2 and orders2 (with a time) and so on. In each,
+    order 7 is shipped before it was ordered, and order 9 is ordered before its customer signed up. date, stamp: how this
+    database writes a DATE and a time. zone, time: its types for a time with and without a time zone."""
+    out, day = [], dt.datetime(2025, 3, 1, 9, 30)
+    for n, style in TEXT_DATES.items():
+        out.append(f"CREATE TABLE {prefix}customers{n} (customer_id INT PRIMARY KEY, signup_date {varchar})")
+        out.append(f"CREATE TABLE {prefix}orders{n} (order_id INT PRIMARY KEY, customer_id INT, ordered {varchar}, shipped {varchar}, "
+                   f"FOREIGN KEY (customer_id) REFERENCES {prefix}customers{n} (customer_id))")
+        for i in range(1, 11):
+            out.append(f"INSERT INTO {prefix}customers{n} VALUES ({i}, '{(day + dt.timedelta(days=2 * i)).strftime(style)}')")
+        for i in range(1, 31):
+            ordered = day + dt.timedelta(days=-5 if i == 9 else 60 + i)
+            shipped = ordered + dt.timedelta(days=-12 if i == 7 else 3)
+            shipped = {20: "''", 21: "NULL"}.get(i, f"'{shipped.strftime(style)}'")
+            out.append(f"INSERT INTO {prefix}orders{n} VALUES ({i}, {i % 10 + 1}, '{ordered.strftime(style)}', {shipped})")
+    # a declared link on such a column, whose other side holds a value that is no date
+    varchar = varchar.replace("40", "10")
+    out += [f"CREATE TABLE {prefix}days (day_text {varchar} PRIMARY KEY)", f"INSERT INTO {prefix}days VALUES ('closed')",
+            f"CREATE TABLE {prefix}shifts (shift_id INT PRIMARY KEY, day_text {varchar}, "
+            f"FOREIGN KEY (day_text) REFERENCES {prefix}days (day_text))"]
+    for i in range(1, 29):
+        out += [f"INSERT INTO {prefix}days VALUES ('2025-03-{i:02d}')", f"INSERT INTO {prefix}shifts VALUES ({i}, '2025-03-{i:02d}')"]
+    # two calendars, one of real dates and one of German text for the year before; one booking is on a day that they do not have
+    for name, kind, year, write in (("", "DATE", 2025, lambda d: date.format(d)), ("_text", varchar, 2024, lambda d: f"'{d:%d.%m.%Y}'")):
+        out += [f"CREATE TABLE {prefix}calendar{name} (cal_day {kind} PRIMARY KEY, note VARCHAR(10))",
+                f"CREATE TABLE {prefix}bookings{name} (booking_id INT PRIMARY KEY, booked_for {kind})"]
+        for i in range(1, 41):
+            d = dt.date(year, 3, 1) + dt.timedelta(days=i)
+            out += [f"INSERT INTO {prefix}calendar{name} VALUES ({write(d)}, 'n{i}')",
+                    f"INSERT INTO {prefix}bookings{name} VALUES ({i}, {write(d if i != 7 else d + dt.timedelta(days=200))})"]
+    out.append(f"CREATE TABLE {prefix}patients (patient_id INT PRIMARY KEY, birth_date VARCHAR(20))")
+    out += [f"INSERT INTO {prefix}patients VALUES ({i}, '{1940 + i}-04-1{i % 10}')" for i in range(1, 41)]
+    if zone:  # real times with a time zone next to a time without one, and next to a day
+        out += [f"CREATE TABLE {prefix}trips_tz (trip_id INT PRIMARY KEY, ordered_at {zone}, shipped_at {time})",
+                f"CREATE TABLE {prefix}drops_tz (drop_id INT PRIMARY KEY, ordered_at {zone}, delivered_on DATE)"]
+        for i in range(1, 31):
+            at = dt.datetime(2027, 3, 1, 20) + dt.timedelta(hours=5 * i)
+            here = stamp.format(f"{at + dt.timedelta(hours=5, minutes=30)} +05:30")
+            shipped = at + dt.timedelta(hours=1, days=-12 if i == 7 else 0)
+            out += [f"INSERT INTO {prefix}trips_tz VALUES ({i}, {here}, {stamp.format(shipped)})",
+                    f"INSERT INTO {prefix}drops_tz VALUES ({i}, {here}, {date.format(at.date() - dt.timedelta(days=12 if i == 9 else 0))})"]
+    return sorted(out, key=lambda s: s.startswith("INSERT"))  # the tables first, so that the rows can be one transaction
+
+
+def check_text_dates(url: str, run, schema_name=None) -> None:
+    """Both rows are found in every style, and the SQL in the report lists them on the server, whose columns are text."""
+    p = profile(url, schema=schema_name)
+    jsonschema.validate(p.data, schema())
+    checks = {r["id"].lower(): r for r in p.data["date_checks"] if r["violations"]}
+    zoned = {i: checks.pop(i) for i in list(checks) if "_tz." in i}
+    if any(t["name"].lower() == "trips_tz" for t in p.data["tables"]):  # compared in UTC, by the SQL too, whatever the session says
+        assert {i: r["violations"] for i, r in zoned.items()} == {"trips_tz.shipped_at >= trips_tz.ordered_at": 1,
+                                                                  "drops_tz.delivered_on >= drops_tz.ordered_at": 1}
+        for i, r in zoned.items():
+            assert [x[0] for x in run(r["sql"].rstrip(";"))] == [9 if "drops" in i else 7], r["sql"]
+    assert set(checks) == {x for n in TEXT_DATES for x in (f"orders{n}.shipped >= orders{n}.ordered",
+                                                           f"orders{n}.ordered >= customers{n}.signup_date")}
+    for name, r in checks.items():
+        assert r["violations"] == 1
+        if r["sql"] is None:  # MySQL and Oracle: no safe way to write a time with a time zone
+            assert any(n in name for n in "78") and p.data["source"]["kind"] in ("mysql", "mariadb", "oracle"), name
+            continue
+        rows = run(r["sql"].rstrip(";"))
+        assert [x[0] for x in rows] == [7 if "shipped" in name else 9], r["sql"]
+    [link] = [l for l in p.accepted_links if l["child"]["table"].lower().endswith("shifts")]
+    assert link["status"] == "declared" and link["health"]["orphans"]["rows"] == 0
+    check_calendars(p, run)
+    for t in p.data["tables"]:
+        for c in t["columns"][-1:] if t["name"].lower()[-1].isdigit() else ():
+            assert c["type"] in ("date", "timestamp") and any("stored as text" in w for w in c["warnings"]), (t["name"], c)
+    # part of a table cannot show that every value is a date, so there the column stays text, with a note
+    p = profile(url, schema=schema_name, sample=20, mask_pii=True)
+    check_calendars(p, run, sampled=True)
+    [born] = [c for t in p.data["tables"] for c in t["columns"] if c["name"].lower() == "birth_date"]
+    assert born["personal_data"]["kind"] == "date_of_birth" and born["type"] == "text"
+    assert not re.search(r"19[4-8][0-9]-04-1[0-9]", p.to_json() + p.html() + p.markdown())
+    ordered = [c for t in p.data["tables"] for c in t["columns"] if c["name"].lower() == "ordered"]
+    assert len(ordered) == len(TEXT_DATES) and all(c["type"] == "text" for c in ordered)
+    assert all(any("only part of the table was read" in w for w in c["warnings"]) for c in ordered)
+    assert not [r for r in p.data["date_checks"] if "_tz." not in r["id"].lower()
+                and ("ordered" in r["id"].lower() or "shipped" in r["id"].lower())]
+
+
+def check_calendars(p, run, sampled=False) -> None:
+    """The bookings refer to the calendar of their year, and the SQL lists the one booking on another day. Of a sampled
+    calendar, the days are looked up on the server. The sign-up days without a time are all in the calendar of 2025."""
+    for t in p.data["tables"]:
+        assert not [w for w in t["warnings"] if "key" in w], t["warnings"]
+    found = {l["id"].lower(): l for l in p.accepted_links if "calendar" in l["parent"]["table"].lower()}
+    signups = {i: found.pop(i) for i in list(found) if ".signup_date -> " in i}
+    assert set(signups) <= {f"customers{n}.signup_date -> calendar.cal_day" for n, style in TEXT_DATES.items() if "%H" not in style}
+    assert all(l["health"]["orphans"]["rows"] == 0 for l in signups.values())
+    assert set(found) == {f"bookings{x}.booked_for -> calendar{x}.cal_day" for x in ("", "_text")}
+    for name, link in found.items():
+        o = link["health"]["orphans"]
+        assert o["rows"] in ((0, 1) if sampled else (1,)) and bool(o.get("checked_on_server")) is sampled, (name, o)
+        if o["rows"]:
+            assert [int(x[0]) for x in run(o["sql"].rstrip(";"))] == [7], o["sql"]
+
+
+def test_postgres_text_dates(pg):
+    import psycopg
+
+    with psycopg.connect(pg["admin"], autocommit=True) as con:
+        user = parse_url(pg["url"]).user
+        con.execute("CREATE SCHEMA textual")
+        try:
+            con.execute("SET TIME ZONE 'America/New_York'")
+            for s in text_date_tables(prefix="textual.", zone="TIMESTAMPTZ"):
+                con.execute(s)
+            con.execute(f"GRANT USAGE ON SCHEMA textual TO {user}")
+            con.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA textual TO {user}")
+            check_text_dates(pg["url"], lambda sql: con.execute(sql).fetchall(), "textual")
+        finally:
+            con.execute("DROP SCHEMA textual CASCADE")
+
+
+def test_mysql_text_dates(my):
+    import pymysql
+
+    u = parse_url(admin_url(my["engine"]))
+    db = my["db"].replace("rp_test", "rp_text")
+    con = pymysql.connect(host=u.host, port=u.port, user=u.user, password=u.password or "", autocommit=True)
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        run(f"CREATE DATABASE {db}")
+        statements = text_date_tables(prefix=f"{db}.")
+        for s in statements:
+            if s.startswith("CREATE"):
+                run(s)
+        con.begin()  # one transaction: a commit for each row takes minutes on a slow disk
+        for s in statements:
+            if s.startswith("INSERT"):
+                run(s)
+        con.commit()
+        run(f"GRANT SELECT ON {db}.* TO '{my['user']}'@'%'")
+        check_text_dates(my["url"], run, db)
+    finally:
+        run(f"DROP DATABASE IF EXISTS {db}")
+        con.close()
+
+
+@pytest.mark.parametrize("time", ["TIMESTAMP", "TIMESTAMPTZ"])
+def test_postgres_sql_lists_the_counted_rows(pg, date_config, time):
+    import psycopg
+
+    with psycopg.connect(pg["admin"], autocommit=True) as con:
+        user = parse_url(pg["url"]).user
+        con.execute("CREATE SCHEMA counted")
+        try:
+            con.execute("SET TIME ZONE 'UTC'")
+            for s in mixed_date_tables(time, prefix="counted."):
+                con.execute(s)
+            con.execute(f"GRANT USAGE ON SCHEMA counted TO {user}")
+            con.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA counted TO {user}")
+            con.execute("SET TIME ZONE 'America/New_York'")
+            check_counts(profile(pg["url"], schema="counted", config=date_config), lambda sql: con.execute(sql).fetchall())
+        finally:
+            con.execute("DROP SCHEMA counted CASCADE")
+
+
+def test_mysql_sql_lists_the_counted_rows(my, date_config):
+    import pymysql
+
+    u = parse_url(admin_url(my["engine"]))
+    db = my["db"].replace("rp_test", "rp_count")
+    con = pymysql.connect(host=u.host, port=u.port, user=u.user, password=u.password or "", autocommit=True)
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        run(f"CREATE DATABASE {db}")
+        for s in mixed_date_tables("DATETIME(6)", prefix=f"{db}."):
+            run(s)
+        run(f"GRANT SELECT ON {db}.* TO '{my['user']}'@'%'")
+        check_counts(profile(my["url"], schema=db, config=date_config), run)
+    finally:
+        run(f"DROP DATABASE IF EXISTS {db}")
         con.close()
 
 

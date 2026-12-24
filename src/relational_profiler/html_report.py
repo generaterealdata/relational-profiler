@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 
 from .util import column_type, n_of, not_run, orphans_clean, percent
+from .duplicates import NOT_SEARCHED
 from .health import NO_ROWS
 from .keys import ACCEPTED_STATUSES
 from .erd import linked_tables, mermaid, problem_tables, svg, table_anchors
@@ -636,6 +637,8 @@ def _duplicates(d: dict) -> str:
            'the same e-mail address, phone number, national ID or date of birth (high confidence) or only by the '
            'address (medium, listed here but not under "What needs attention"). A matching name alone never counts. '
            '<code>--fail-on duplicates</code> fails a run on the high-confidence ones.</p>']
+    left_out = [(t["name"], w) for t in d["tables"] for w in t["warnings"] if w.startswith(NOT_SEARCHED)]
+    out += [f'<p class="small muted"><code>{e(name)}</code>: {e(w[0].lower() + w[1:])}</p>' for name, w in left_out]
     if not dups:
         out.append('<p class="empty">No duplicates found. Tables are searched when they hold a name and an e-mail, '
                    'phone, national ID, date of birth or address.</p>')
@@ -882,7 +885,7 @@ def _tables(d: dict) -> str:
                    f'<span class="muted">{n_of(t["rows"], "row")}{_sample_label(t)} \u00b7 {n_of(t["column_count"], "column")} \u00b7 '
                    f'{e(t["format"])}</span><span>{key}</span></summary>')
         for w in t["warnings"]:
-            out.append(f'<p class="{"muted small" if w == pair else "cwarn"}">{e(w)}</p>')
+            out.append(f'<p class="{"muted small" if w == pair or w.startswith(NOT_SEARCHED) else "cwarn"}">{e(w)}</p>')
         others = [k for k in t["key_candidates"] if k["column"] != pk]
         if others:
             out.append('<p class="muted small">Other unique columns: '

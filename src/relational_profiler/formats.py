@@ -339,6 +339,10 @@ def load_duckdb_file(db: Database, path: Path) -> None:
                              "ORDER BY 1, 2").fetchall()
         schemas = {s for s, _ in tables}
         names = {}
+        for t, cols, parent, pcols in con.execute(
+                "SELECT table_name, constraint_column_names, referenced_table, referenced_column_names FROM duckdb_constraints() "
+                "WHERE database_name = 'rp_src' AND constraint_type = 'FOREIGN KEY'").fetchall():
+            db.link_columns |= {(t.lower(), c.lower()) for c in cols} | {((parent or "").lower(), c.lower()) for c in pcols or []}
         for schema, tname in tables:
             name = tname if schemas == {"main"} or schema == "main" else f"{schema}.{tname}"
             names[(schema, tname)] = name
@@ -615,6 +619,7 @@ class _Dump:
     def __init__(self):
         self.tables: dict[str, dict] = {}  # lower name -> {name, columns, types, pk, fks, rows}
         self.skipped = 0
+        self.engine: str | None = None  # what wrote it, for the SQL that is offered; None: the file does not show it
 
     def table(self, name: str) -> dict:
         return self.tables.setdefault(name.lower(), {"name": name, "columns": [], "types": {}, "pk": [], "fks": [], "rows": [],
@@ -734,6 +739,10 @@ class _Dump:
         t["rows"].append((cols, rows))
 
 
+_WROTE = {"postgresql": r"(?m)^-- PostgreSQL database dump|^SET client_encoding|^SELECT pg_catalog[.]|FROM stdin;",
+          "sqlite": r"(?im)^PRAGMA foreign_keys|sqlite_sequence|AUTOINCREMENT"}
+
+
 def read_dump(paths: list[Path]) -> tuple[_Dump, list[dict]]:
     dump, skipped = _Dump(), []
     for path in paths:
@@ -741,6 +750,7 @@ def read_dump(paths: list[Path]) -> tuple[_Dump, list[dict]]:
             text = f.read()
         head = text[:65536]
         backslash = "`" in head or "ENGINE=" in head.upper() or "/*!40" in head
+        dump.engine = dump.engine or ("mysql" if backslash else next((e for e, rx in _WROTE.items() if re.search(rx, text)), None))
         for item in _statements(text, backslash):
             stmt, data = item if isinstance(item, tuple) else (item, None)
             stmt = _strip_head(stmt)
@@ -768,6 +778,10 @@ def add_dump(db: Database, paths: list[Path], tmp: Path) -> None:
         db.skipped.append({"file": paths[0].name, "reason": f"{n_of(len(skipped) - 20, 'more statement')} were not read"})
     source = paths[0].name if len(paths) == 1 else f"{len(paths)} .sql files"
     for t in dump.tables.values():
+        for cols, parent, pcols in t["fks"]:
+            key = [c for c in pcols if c] or dump.tables.get(parent.lower(), {}).get("pk", [])
+            db.link_columns |= {(t["name"].lower(), c.lower()) for c in cols} | {(parent.lower(), c.lower()) for c in key}
+    for t in dump.tables.values():
         if not t["columns"]:
             continue
         cols = t["columns"]
@@ -792,6 +806,8 @@ def add_dump(db: Database, paths: list[Path], tmp: Path) -> None:
             c.default, c.comment = t["defaults"].get(c.name), t["comments"].get(c.name)
         for cols_fk, parent, pcols in t["fks"]:
             db.declared_fks.append(DeclaredFK(t["name"], cols_fk, parent, pcols))
+    if db.tables and all(t.format == "sql" for t in db.tables):
+        db.dump_engine = dump.engine or "sqldump"
 
 
 def extension_kind(filename: str) -> tuple[str, str] | None:

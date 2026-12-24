@@ -1,6 +1,6 @@
 name: release
 
-# A tag such as v0.1.0 builds, checks and publishes that version. Started by hand, it only builds and checks.
+# A tag such as v0.1.1 builds, checks and publishes that version. Started by hand, it only builds and checks.
 on:
   push:
     tags: ["v*"]

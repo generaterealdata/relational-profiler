@@ -8,6 +8,9 @@ evidence before you rely on them; [Accuracy](accuracy.md) shows how often they w
   tables it fits, and one line in the [links file](links-file.md) accepts it.
 - Links of more than one column are found from the data only by name (the child holds every column of the parent's key, under the
   same names); declared ones are always checked. A key that is not declared is looked for in up to three columns.
+- A table with one row per day (a daily summary) can still be taken for a parent table when its days are whole numbers
+  (`20250314`) or when its key is the day together with something else, such as the store. Rows of days that are not filled in
+  yet then count as broken. Reject such a link in the [links file](links-file.md).
 
 **Checks**
 - The totals explanations look at the parent table's columns only.
@@ -20,6 +23,8 @@ evidence before you rely on them; [Accuracy](accuracy.md) shows how often they w
 - CSV files need a header row.
 - JSON, Excel and SQL dump files are read in Python: fine for files of tens of megabytes, slow for gigabytes. Excel
   formulas are read as their last computed values.
+- Dates stored as text on a database server are read as dates only when the whole table is read, not from a sample. In a
+  column of a declared link, only dates written like `2025-12-31` are. For a few ways of writing a date the report offers no SQL.
 - On MySQL, MariaDB and SQL Server, text in keys and links is compared the way the server does it: usually ignoring case,
   and often trailing spaces.
 - A random sample on PostgreSQL, SQL Server and Oracle takes whole pages, so rows that sit together on disk come together;

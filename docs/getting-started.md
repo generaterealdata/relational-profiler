@@ -12,7 +12,17 @@ relational-profiler demo --open
 ```
 
 The second line checks a small example shop and opens the report in your browser. If the terminal does not know `pip`, write
-`python -m pip` instead; if it does not know `relational-profiler`, write `python -m relational_profiler`.
+`python -m pip` instead; if it does not know `relational-profiler`, write `python -m relational_profiler`. On Mac and Linux the
+word may be `python3` instead of `python`.
+
+If `pip` stops with "externally managed environment" (some Mac and Linux systems), give the tool a folder of its own, and
+type the second line again in each new terminal:
+
+```
+python3 -m venv profiler-env
+source profiler-env/bin/activate
+pip install relational-profiler
+```
 
 ## 2. Run it on your own folder
 

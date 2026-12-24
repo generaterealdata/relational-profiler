@@ -92,9 +92,15 @@ def find_composite_keys(db: Database, keys: dict[str, list[KeyCandidate]], links
                                   f"({n_of(empty, 'row')} with an empty part, {n_of(repeated, 'repeated combination')}).")
             out[t.name] = ck
             continue
-        if t.row_count == 0 or any(k.chosen for k in keys.get(t.name, [])) or t.declared_pk:
+        own = next((k for k in keys.get(t.name, []) if k.chosen), None)
+        # a time that is different in every row, in a table that is not about days, is a key only when nothing better is
+        by_chance = own is not None and not own.declared and not own.day_table and t.column(own.column).kind in ("date", "timestamp")
+        if t.row_count == 0 or (own and not by_chance) or t.declared_pk:
             continue
         found = _infer_key(db, t, link_children)
+        if found and by_chance:
+            own.chosen = False
+            found.reasons.remove("no single column is")
         if found:
             out[t.name] = found
     return out

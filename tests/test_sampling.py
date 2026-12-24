@@ -234,7 +234,7 @@ def test_random_sample(big):
     acc = t["accounts"]
     assert acc["sample"]["method"] == "random" and acc["rows"] == SAMPLE
     cols = {c["name"]: c for c in acc["columns"]}
-    assert int(cols["account_id"]["max"]) > 10 * SAMPLE  # not the first 2,000 ids
+    assert int(cols["account_id"]["max"]) > 2 * SAMPLE  # not the first 2,000 ids (five blocks or so: chance decides how far they reach)
     assert int(cols["account_id"]["min"]) < ACCOUNTS / 2
     engine = d["source"]["kind"]
     if engine != "mysql":  # random pages

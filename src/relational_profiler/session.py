@@ -12,7 +12,8 @@ from .columns import profile_columns
 from .composite import composite_links, find_composite_keys
 from .config import Config, find_config, load_config
 from .health import check_links
-from .keys import DEFAULT_MIN_SCORE, STATUSES, Link, find_links, find_primary_keys
+from .keys import (DEFAULT_MIN_SCORE, NO_KEY_LEFT_WARNING, NO_KEY_WARNING, STATUSES, Link, find_links,
+                   find_primary_keys)
 from .loader import Database, InputError, ReadOptions, frame_label, load, load_frames, stop_if_full
 from .pii import detect as detect_pii
 from .pii import scrub_profiles
@@ -33,6 +34,7 @@ class ReadHow:
     quick: bool = False
     max_rows: int | None = None
     timeout: float | None = None
+    mentioned: set = field(default_factory=set)  # the words in the user's own conditions, in lower case
 
 
 @dataclass
@@ -85,7 +87,7 @@ def _read(path, how: ReadHow, cfg: Config | None, steps: Steps) -> Database:
     if frames is not None:
         if how.sample is not None:
             raise InputError("sample is for files and databases: DataFrames are in memory already (pass df.head(n))")
-        return load_frames(frames)
+        return load_frames(frames, how.mentioned)
     sample, method = how.sample, how.sample_method
     if how.quick:
         sample, method = sample or QUICK_ROWS, "random"
@@ -99,8 +101,8 @@ def _read(path, how: ReadHow, cfg: Config | None, steps: Steps) -> Database:
             schemas=schemas or None, sample=sample, full=how.full,
             max_rows=DEFAULT_MAX_ROWS if how.max_rows is None else how.max_rows,
             timeout=DEFAULT_TIMEOUT if how.timeout is None else how.timeout, progress=steps, ignore=ignore,
-            sample_method=method))
-    db = load(path, ReadOptions(sample=sample, method=method, progress=steps, ignore=ignore))
+            sample_method=method, mentioned=how.mentioned))
+    db = load(path, ReadOptions(sample=sample, method=method, progress=steps, ignore=ignore, mentioned=how.mentioned))
     if any(t.sampled for t in db.tables):
         db.remote = FileSource(db)
     return db
@@ -119,7 +121,7 @@ def open_data(path, how: ReadHow, cfg: Config | None, step_names, *, progress=No
         db.steps = steps
         s = Session(db, cfg, steps, db.path, name or ("DataFrames" if is_frames(path) else None), include_values, mask_pii,
                     sample=(how.sample or QUICK_ROWS) if how.quick and not is_frames(path) else how.sample)
-        with dialect(db.kind, db.server_names):
+        with dialect(db.dump_engine or db.kind, db.server_names):
             _find_structure(s, min_score)
             yield s
     except (duckdb.Error, MemoryError, OSError) as exc:
@@ -154,15 +156,14 @@ def _find_structure(s: Session, min_score: float) -> None:
     order = {x: i for i, x in enumerate(STATUSES)}
     s.links.sort(key=lambda l: (order[l.status], l.child_table, l.child_column, l.parent_table, l.parent_column))
     for t in db.tables:  # a table with a key of more than one column has a key after all
-        if t.name in s.composite and NO_KEY_WARNING in t.warnings:
-            t.warnings.remove(NO_KEY_WARNING)
+        if t.name in s.composite:
+            t.warnings = [w for w in t.warnings if w not in (NO_KEY_WARNING, NO_KEY_LEFT_WARNING)]
     s.chosen = {t: next((k.column for k in ks if k.chosen), None) for t, ks in s.keys.items()}
     _explain_link_tables(db, s.links, s.chosen)
     s.steps.start("orphans")
     check_links(db, s.links, include_values=s.include_values, child_keys=s.chosen)
 
 
-NO_KEY_WARNING = "No single column is unique and never empty, so this table has no key."
 LINK_TABLE_PREFIX = "Looks like a link table"
 
 
@@ -226,7 +227,7 @@ def _server_confirm(db: Database):
             cache[key] = (None, f"{parent_table} was read as a sample and {parent_table}.{parent_col} has no index, "
                                 f"so the match is from the sample only")
             return cache[key]
-        values = child_values(db, child_table, child_col)
+        values = child_values(db, child_table, child_col, pt.column(parent_col))
         try:
             found = len(db.remote.lookup(parent_table, parent_col, values))
         except LookupFailed as exc:

@@ -115,10 +115,43 @@ def qi(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def as_text(c: Column, other: Column):
+    """How the values of c are written when a link compares them with the other column: a function of the alias ("t." or
+    "") that gives text. Dates that the source keeps as text are that text again where the other side is text, and a time
+    that is compared with a day is the day."""
+    def text(ref: str) -> str:
+        q = ref + qi(c.name)
+        if c.kind == "timestamp" and other.kind == "date":
+            return f"CAST(CAST({q} AS DATE) AS VARCHAR)"
+        return c.text_date and other.kind == "text" and c.text_date.text_again(q) or f"CAST({q} AS VARCHAR)"
+
+    return text
+
+
 def comparable(expr: str, key: Column) -> str:
     """A value as the database compares it with this key: without regard to case and trailing spaces where the column's
     collation says so. A declared link that the server is happy with must not look broken."""
     return f"lower(rtrim({expr}))" if key.loose_text and key.is_text else expr
+
+
+_WORDS = re.compile(r"""'(?:[^']|'')*'|--[^\n]*|(?:(?:"[^"]+"|[A-Za-z_]\w*)\s*\.\s*)?("(?:[^"]|"")+"|[A-Za-z_]\w*)""")
+
+
+def as_written(t: Table, sql: str) -> str:
+    """A condition that the user wrote, for the loaded table. Where the source stores dates as text, the condition was
+    written for that text (created LIKE '2025-%'), so the column is turned back into it."""
+    dates = {c.name.lower(): c.text_date for c in t.columns if c.text_date and c.text_date.text_again("x")}
+    if not dates:
+        return sql
+
+    def one(m) -> str:
+        name = (m[1] or "").strip('"').lower()
+        before, after = sql[:m.start()].rstrip().lower(), sql[m.end():].lstrip()
+        if name not in dates or after[:1] == "(" or (m[1][0] != '"' and (after[:1] == "'" or re.search(r"(\bas|::)$", before))):
+            return m[0]  # another word, a function, or the type in DATE '2025-01-01' and CAST(x AS date)
+        return dates[name].text_again(m[0])
+
+    return _WORDS.sub(one, sql)
 
 
 def ql(value: str) -> str:
@@ -143,6 +176,8 @@ class Column:
     comment: str | None = None  # the comment in the database
     loose_text: bool = False  # the database compares it without regard to case and trailing spaces
     read_expr: str | None = None  # the SQL that reads the column from its source; None: as it is
+    text_date: object = None  # messy.TextDate: the source stores these dates as text, written this way
+    dateish: bool = False  # kept as text, but (nearly) every value is written like a date
 
     @property
     def non_null(self) -> int:
@@ -200,11 +235,13 @@ class DeclaredFK:
 
 @dataclass
 class ReadOptions:
-    """How files are read. sample: at most this many rows per table; ignore(table name): leave the table out."""
+    """How files are read. sample: at most this many rows per table; ignore(table name): leave the table out; mentioned:
+    the words in the user's own conditions, in lower case."""
     sample: int | None = None
     method: str = "first"  # first or random
     ignore: object = None
     progress: object = None  # progress.Steps
+    mentioned: set = field(default_factory=set)
 
 
 @dataclass
@@ -223,9 +260,15 @@ class Database:
     hidden: set = field(default_factory=set)  # the ones whose values must not appear in any output
     database: str | None = None  # databases: the database name
     server_names: dict = field(default_factory=dict)  # table -> (schema, name), where SQL needs the schema
+    dump_engine: str | None = None  # SQL dumps: the kind of database that wrote it, when the file shows it
+    link_columns: set = field(default_factory=set)  # (table, column), lower case, of declared links; filled before reading
     read: ReadOptions = field(default_factory=lambda: ReadOptions())
     steps: object = None  # progress.Steps: what the run is doing, for the progress bar
     tmp: object = None  # a TemporaryDirectory kept until close(): the working file, or the files behind a sample
+
+    def text_dates(self, table: str, whole: bool = True) -> dict:
+        """What messy.read_text_dates must know about a table: see there."""
+        return {"keep": {c for t, c in self.link_columns if t == table.lower()}, "mentioned": self.read.mentioned, "whole": whole}
 
     def part(self, done: float, total: float, detail: str = "", size: float = 0) -> None:
         """Tell the progress bar how far the current step is (see progress.Steps.part)."""
@@ -285,6 +328,10 @@ def connect(folder: Path | None = None) -> duckdb.DuckDBPyConnection:
     try:
         con.execute("SET enable_progress_bar = false")  # long queries must not draw a bar in the user's terminal
     except duckdb.Error:  # in a notebook without ipywidgets DuckDB has no bar, and refuses the setting
+        pass
+    try:  # times with a time zone, and texts that mix them with times without one, give the same report on every computer
+        con.execute("SET TimeZone = 'UTC'")
+    except duckdb.Error:  # a DuckDB built without time zones, which works in UTC anyway
         pass
     return con
 
@@ -396,13 +443,14 @@ def table_from_text(db: Database, scan: str, ident: str, name: str, source: str,
     total = con.execute(f"SELECT count(*) FROM {scan}").fetchall()[0][0] if n is not None else None
     if total is None or total <= n:
         if size >= LARGE_BYTES / 4:  # read the file twice instead of keeping an all-text copy of it
-            return _typed_from(con, scan, ident, name, source, fmt, hints, declared)
+            return _typed_from(con, scan, ident, name, source, fmt, hints, declared, db.text_dates(name))
         part = ""
     else:
         part = _sample_clause(db)
     raw = f"raw_{ident}"
     con.execute(f"CREATE TEMP TABLE {qi(raw)} AS SELECT * FROM {scan}{part}")
-    table = typed_from_raw(con, raw, ident, name, source, fmt, text_hint=hints, declared=declared)
+    table = typed_from_raw(con, raw, ident, name, source, fmt, text_hint=hints, declared=declared,
+                           text_dates=db.text_dates(name))
     if part:
         _mark_sampled(db, table, total, scan)
     return table
@@ -429,7 +477,7 @@ def table_from_typed(db: Database, scan: str, ident: str, name: str, source: str
     if part or copy:
         src = qi(f"src_{ident}")
         con.execute(f"CREATE TABLE {src} AS SELECT * FROM {scan}{part}")
-    table = _typed_view(con, src, ident, name, source, fmt)
+    table = _typed_view(con, src, ident, name, source, fmt, db.text_dates(name))
     if part:
         _mark_sampled(db, table, total, scan)
     return table
@@ -671,9 +719,10 @@ def _possible(values) -> set[str]:
 
 
 def _infer_columns(con, raw: str, names: list[str], text_hint: dict[str, str] | None = None,
-                   messy: bool = False) -> list[Column]:
+                   messy: bool = False, text_dates: dict | None = None) -> list[Column]:
     """Decide the type of every column of an all-text table (raw: SQL after FROM), with one aggregate query, and a
-    second one over the columns left as text when the source is a text file (messy.py)."""
+    second one over the columns left as text: all of them when the source is a text file, otherwise the ones that may
+    hold dates (messy.py). text_dates: see messy.read_text_dates."""
     text_hint = text_hint or {}
     if not names:
         return []
@@ -736,17 +785,22 @@ def _infer_columns(con, raw: str, names: list[str], text_hint: dict[str, str] | 
             col.read_expr = f"CAST({f'lower({v})' if col.db_type == 'BOOLEAN' else v} AS {col.db_type})"
         cols.append(col)
     if messy:
-        from .messy import COUNTS, counts_sql, read_as
+        from .messy import COUNTS, counts_sql, mostly_dates, read_as
 
         again = [(c, row[c.position * 8]) for c in cols if c.kind == "text"]
         for start in range(0, len(again), 40):  # wide tables: 40 columns a query
             part = again[start:start + 40]
             res = con.execute("SELECT " + ", ".join(
-                counts_sql(qi(c.name), k, _surely_text(look[c.position], None, messy=True))
+                counts_sql(qi(c.name), k, _surely_text(look[c.position], None, messy=True) and not mostly_dates(look[c.position]))
                 for k, (c, _) in enumerate(part)) + " "
                               f"FROM {raw}").fetchall()[0]
             for k, (c, filled) in enumerate(part):
                 read_as(c, qi(c.name), res[k * COUNTS:(k + 1) * COUNTS], filled)
+    else:
+        from .messy import mostly_dates, read_text_dates
+
+        read_text_dates(con, raw, [c for c in cols if c.kind == "text" and not c.id_like and mostly_dates(look[c.position])],
+                        **(text_dates or {"keep": set(), "mentioned": set()}))
     return cols
 
 
@@ -754,17 +808,19 @@ MESSY_FORMATS = ("csv", "excel", "json")  # text sources: nothing declares a typ
 
 
 def typed_from_raw(con, raw: str, ident: str, name: str, source: str, fmt: str,
-                    text_hint: dict[str, str] | None = None, declared: dict[str, str] | None = None) -> Table:
-    table = _typed_from(con, qi(raw), ident, name, source, fmt, text_hint, declared)
+                    text_hint: dict[str, str] | None = None, declared: dict[str, str] | None = None,
+                    text_dates: dict | None = None) -> Table:
+    table = _typed_from(con, qi(raw), ident, name, source, fmt, text_hint, declared, text_dates)
     con.execute(f"DROP TABLE {qi(raw)}")
     return table
 
 
 def _typed_from(con, from_sql: str, ident: str, name: str, source: str, fmt: str,
-                text_hint: dict[str, str] | None = None, declared: dict[str, str] | None = None) -> Table:
+                text_hint: dict[str, str] | None = None, declared: dict[str, str] | None = None,
+                text_dates: dict | None = None) -> Table:
     """All-text rows (from_sql: what follows FROM) into a table with a type per column."""
     names = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {from_sql}").fetchall()]
-    cols = _infer_columns(con, from_sql, names, text_hint, messy=fmt in MESSY_FORMATS)
+    cols = _infer_columns(con, from_sql, names, text_hint, messy=fmt in MESSY_FORMATS, text_dates=text_dates)
     for c in cols:
         if declared:
             c.declared_type = declared.get(c.name)
@@ -772,7 +828,7 @@ def _typed_from(con, from_sql: str, ident: str, name: str, source: str, fmt: str
     con.execute(f"CREATE TABLE {qi(ident)} AS SELECT {select} FROM {from_sql}")
     rows = con.execute(f"SELECT count(*) FROM {qi(ident)}").fetchone()[0]
     for c in cols:  # dates written with a time that is always midnight are dates
-        if c.db_type == "TIMESTAMP" and c.read_expr and "try_strptime" in c.read_expr:
+        if c.db_type == "TIMESTAMP" and not c.text_date and c.read_expr and "try_strptime" in c.read_expr:
             q = qi(c.name)
             if con.execute(f"SELECT count(*) FROM {qi(ident)} WHERE {q} <> date_trunc('day', {q})").fetchone()[0] == 0:
                 con.execute(f"ALTER TABLE {qi(ident)} ALTER {q} TYPE DATE")
@@ -803,8 +859,9 @@ def _parquet_kind(db_type: str) -> str:
 FLOAT_TYPES = ("FLOAT", "DOUBLE", "REAL")
 
 
-def _typed_view(con, from_sql: str, ident: str, name: str, source: str, fmt: str) -> Table:
-    """A view over a source that already has types (Parquet, a DataFrame, a DuckDB table, JSON...).
+def _typed_view(con, from_sql: str, ident: str, name: str, source: str, fmt: str, text_dates: dict | None = None) -> Table:
+    """A view over a source that already has types (Parquet, a DataFrame, a DuckDB table, JSON...). Text columns that
+    hold nothing but dates become dates (messy.read_text_dates).
     ID-like whole numbers become text so they match keys stored as text; so do ID-like decimals that are all whole
     numbers (pandas stores an integer column with gaps as float: 42.0 is customer 42)."""
     desc = con.execute(f"DESCRIBE SELECT * FROM {from_sql}").fetchall()
@@ -837,6 +894,16 @@ def _typed_view(con, from_sql: str, ident: str, name: str, source: str, fmt: str
         if exprs[-1] != q:
             col.read_expr = exprs[-1].rsplit(" AS ", 1)[0]
         cols.append(col)
+    texts = [c for c in cols if c.kind == "text" and c.db_type == "VARCHAR" and not c.id_like and not c.read_expr]
+    if texts:
+        from .messy import mostly_dates, read_text_dates
+
+        look = list(zip(*con.execute(f"SELECT {', '.join(qi(c.name) for c in texts)} FROM {from_sql} LIMIT 1000").fetchall()))
+        read_text_dates(con, from_sql, [c for c, seen in zip(texts, look) if mostly_dates(seen)],
+                        **(text_dates or {"keep": set(), "mentioned": set()}))
+        for c in texts:
+            if c.text_date:
+                exprs[c.position] = f"{c.read_expr} AS {qi(c.name)}"
     con.execute(f"CREATE VIEW {qi(ident)} AS SELECT {', '.join(exprs)} FROM {from_sql}")
     # Text columns: integer-looking? empty? leading zeros? (one query)
     checks = []
@@ -879,13 +946,13 @@ def frame_label(obj) -> str | None:
     return None
 
 
-def load_frames(frames: dict) -> Database:
+def load_frames(frames: dict, mentioned: set | None = None) -> Database:
     """In-memory tables (pandas or Polars DataFrames, Arrow tables), by table name, into a fresh DuckDB.
     The values are copied once, so the caller's objects are only read."""
     if not frames:
         raise InputError("No DataFrames given: pass {'table_name': dataframe, ...}")
     con = connect()
-    db = Database(con=con, path="(in memory)", kind="dataframe")
+    db = Database(con=con, path="(in memory)", kind="dataframe", read=ReadOptions(mentioned=mentioned or set()))
     seen: dict[str, str] = {}
     for name, obj in frames.items():
         if not isinstance(name, str) or not name.strip():
@@ -911,7 +978,7 @@ def load_frames(frames: dict) -> Database:
             con.register(reg, obj)
             con.execute(f"CREATE TABLE {qi(src)} AS SELECT * FROM {qi(reg)}")
             con.unregister(reg)
-            db.tables.append(_typed_view(con, qi(src), ident, name, label, "dataframe"))
+            db.tables.append(_typed_view(con, qi(src), ident, name, label, "dataframe", db.text_dates(name)))
         except (duckdb.Error, ImportError, TypeError, ValueError) as exc:
             con.close()
             raise InputError(f"Table '{name}' ({label}) could not be read: {short_error(exc)}") from exc
@@ -956,6 +1023,10 @@ def _load_sqlite(db: Database, path: Path, tmp: Path) -> None:
         views = [r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type = 'view'").fetchall()]
         for v in views:
             db.skipped.append({"file": v, "reason": "a view, not a table (views are not profiled)"})
+        for tname in names:
+            for r in src.execute(f"PRAGMA foreign_key_list({qi(tname)})").fetchall():
+                pk = [x[1] for x in src.execute(f"PRAGMA table_info({qi(r[2])})").fetchall() if x[5]]
+                db.link_columns |= {(tname.lower(), r[3].lower())} | {(r[2].lower(), c.lower()) for c in ([r[4]] if r[4] else pk)}
         for tname in names:
             if _left_out(db, tname, tname):
                 continue

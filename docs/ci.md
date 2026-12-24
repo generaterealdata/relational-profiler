@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: generaterealdata/relational-profiler@v0.1.0
+      - uses: generaterealdata/relational-profiler@v0.1.1
         with:
           path: data/
           fail-on: orphans,dates
@@ -63,7 +63,7 @@ To check seed data before each commit, add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/generaterealdata/relational-profiler
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: relational-profiler
         args: [tests/seed, --fail-on, orphans]
@@ -90,3 +90,11 @@ does not fail the run unless you add `--fail-on-growth` (any growth), `--fail-on
 rows) or `--fail-on-growth pct:5` (more than 5% more rows). Refresh the baseline when you fix things.
 
 Without `--fail-on`, `--baseline` only reports.
+
+## A badge
+
+If your data passes, you can say so in the README of your own project:
+
+```markdown
+[![Data checked with relational-profiler](https://img.shields.io/badge/data%20checked%20with-relational--profiler-0e6c8a)](https://www.generaterealdata.com/relational-profiler/?ref=rp-badge)
+```

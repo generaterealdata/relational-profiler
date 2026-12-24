@@ -2,7 +2,7 @@
 that is not in the repository.
 
     python -m build
-    python scripts/check_packages.py dist [--tag v0.1.0] [--notes notes.md]
+    python scripts/check_packages.py dist [--tag v0.1.1] [--notes notes.md]
 
 --notes writes the changelog text of this version, for the GitHub release.
 """

@@ -24,9 +24,9 @@ from __future__ import annotations
 from itertools import combinations, permutations
 
 from .keys import Link
-from .loader import Column, Database, Table, qi
+from .loader import Column, Database, Table, as_text, qi
 from .names import normalize, split_key_suffix, table_stems
-from .sqltext import sql_literal, sql_name, sql_table
+from .sqltext import sql_dates, sql_filled, sql_join, sql_literal, sql_name, sql_table
 from .util import json_value, n_of, percent, rnd
 
 RULE_KINDS = ("column_rule", "conditional", "derived", "date_order", "overlap", "row_limit", "rare_value")
@@ -324,6 +324,8 @@ def _fd_groups(t: Table, keys: list[str], qb: str) -> str:
 
 def _filled(c: Column, ref: str = "", portable: bool = False) -> str:
     q = ref + (sql_name(c.name) if portable else qi(c.name))
+    if portable and c.text_date:
+        return sql_filled(c, ref)
     if c.is_text:
         return f"({q} IS NOT NULL AND TRIM({q}) <> '')"
     if c.kind in NUMERIC:
@@ -661,8 +663,8 @@ def _date_order(ctx: _Ctx, t: Table, named: set) -> list[dict]:
                 f"FROM {t.sql} WHERE {y} < {x} ORDER BY d DESC LIMIT {EXAMPLES}").fetchall()
             examples = [{"key": json_value(k), early.name: json_value(e), late.name: json_value(lv), "days": d}
                         for k, e, lv, d in rows]
-        se, sl = sql_name(early.name), sql_name(late.name)
-        sql = f"SELECT *\nFROM {sql_table(t.name)}\nWHERE {sl} < {se}\nORDER BY {se};"
+        both = sql_dates(early, late)
+        sql = f"SELECT *\nFROM {sql_table(t.name)}\nWHERE {both[1]} < {both[0]}\nORDER BY {both[0]};" if both else None
         ev = [f"{late.name} is on or after {early.name} in {ok:,} of {n_of(n, 'row')} with both dates ({percent(ok / n)})",
               "found from the values; the column names do not say it"]
         summary = (f"{n_of(exc, 'row')} of {n:,} ({percent(exc / n)}) {'has' if exc == 1 else 'have'} {late.name} before "
@@ -763,8 +765,8 @@ def _copied_columns(ctx: _Ctx) -> list[dict]:
                     same = f"CAST({qc} AS TIMESTAMP) = CAST({qp} AS TIMESTAMP)"
                 else:
                     same = f"CAST({qc} AS VARCHAR) = CAST({qp} AS VARCHAR)"
-                join = (f"FROM {ct.sql} c JOIN {pt.sql} p ON CAST(p.{qi(l.parent_column)} AS VARCHAR) = "
-                        f"CAST(c.{qi(l.child_column)} AS VARCHAR) WHERE {qc} IS NOT NULL AND {qp} IS NOT NULL")
+                lc, lp = ct.column(l.child_column), pt.column(l.parent_column)
+                join = (f"FROM {ct.sql} c JOIN {pt.sql} p ON {as_text(lp, lc)('p.')} = {as_text(lc, lp)('c.')} WHERE {qc} IS NOT NULL AND {qp} IS NOT NULL")
                 n, agree = db.con.execute(f"SELECT count(*), count(*) FILTER (WHERE {same}) {join}").fetchall()[0]
                 if n < 20 or agree / n < MIN_COPY_SHARE:
                     continue
@@ -775,12 +777,13 @@ def _copied_columns(ctx: _Ctx) -> list[dict]:
                                           f"LIMIT {EXAMPLES}").fetchall()
                     examples = [{"key": json_value(k), "copy": json_value(a), "parent": json_value(b)}
                                 for k, a, b in rows]
-                sc, sp = sql_name(c.name), sql_name(p.name)
+                sp = sql_name(p.name)
+                on = sql_join(lc, lp)
+                both = sql_dates(c, p, "c.", "p.", by_day=False) if c.kind in DATES else (f"c.{sql_name(c.name)}", f"p.{sp}")
                 sql = "\n".join([f"SELECT c.*, p.{sp} AS {sql_name(normalize(pt.name) + '_' + np_)}",
                                  f"FROM {sql_table(ct.name)} c",
-                                 f"JOIN {sql_table(pt.name)} p ON p.{sql_name(l.parent_column)} = "
-                                 f"c.{sql_name(l.child_column)}",
-                                 f"WHERE c.{sc} <> p.{sp};"])
+                                 f"JOIN {sql_table(pt.name)} p ON {on}",
+                                 f"WHERE {both[0]} <> {both[1]};"]) if both and on else None
                 ev = [f"along the link {l.id}, {ct.name}.{c.name} equals {pt.name}.{p.name} in {agree:,} of {n:,} "
                       f"rows ({percent(agree / n)})"]
                 if exc:

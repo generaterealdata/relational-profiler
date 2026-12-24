@@ -11,6 +11,9 @@ Two levels:
            written as 42.0, day/month/year dates, money as "1,234.50", headers in another style, one file with
            semicolons, one in Windows-1252, one with a byte-order mark
 
+Both levels also hold columns of numbers and codes that are easy to take for phone numbers (order numbers, ISBNs, ZIP+4
+codes, part numbers, periods, time slots, dates written as text). Nothing should be reported for them.
+
 Each check gets precision (of what was reported, the share that is right) and recall (of what is there, the share
 that was reported). Links and personal data are counted per column, everything else per row.
 
@@ -73,6 +76,7 @@ class Data:
         self.planted: dict[str, dict] = defaultdict(dict)  # check -> {(table, key): what}
         self.duplicates: dict[tuple, str] = {}  # (table, key, key) -> how it was varied
         self.touched: set = set()  # (table, column, key) changed by mess
+        self.lookalikes: set = set()  # (table, column) of numbers and codes that are not personal data
 
     def key(self, table: str) -> pd.Series:
         df, (first, *rest) = self.tables[table], self.pk[table]
@@ -502,6 +506,38 @@ def plant(d: Data, rng: random.Random) -> None:
             d.touched.add((ct, cc, keys[i]))  # it breaks rules on that column too: right, and counted as an orphan
 
 
+def add_lookalikes(d: Data, rng: random.Random) -> None:
+    """Columns that look a little like phone numbers and are not: some in the table with people, some in a large one."""
+    def isbn(_i):
+        n = f"978{rng.randrange(10 ** 9):09d}"
+        check = -sum(int(x) * (3 if i % 2 else 1) for i, x in enumerate(n)) % 10
+        return f"{n[:3]}-{n[3]}-{n[4:7]}-{n[7:12]}-{check}"
+
+    def day():
+        return pd.Timestamp("2024-01-01") + pd.Timedelta(days=rng.randrange(700))
+
+    def period(_i):
+        start = rng.randint(1990, 2022)
+        return f"{start}-{start + rng.randint(1, 6)}"
+
+    def slot(_i):
+        start = rng.randint(7, 17)
+        return f"{start:02d}.00-{start + rng.randint(1, 4):02d}.{rng.choice(('00', '30'))}"
+
+    people = {"zip4": lambda i: f"{rng.randint(10000, 99999)}-{rng.randint(1000, 9999)}",
+              "part_no": lambda i: f"{rng.randint(100, 999)}-{rng.randint(1000, 9999)}",
+              "time_slot": slot,
+              # a few values are not dates, so this one stays text in a CSV file too
+              "printed_on": lambda i: "not known" if i % 40 == 7 else f"{day():%d.%m.%Y}"}
+    large = {"order_number": lambda i: f"2025-{10000 + i}", "invoice_ref": lambda i: f"2025 {200000 + i * 3}",
+             "isbn": isbn, "period": period, "checked_on": lambda i: f"{day():%Y-%m-%d}"}
+    big = max((t for t in d.tables if len(d.tables[t]) <= 40000), key=lambda t: len(d.tables[t]))
+    for table, columns in ((d.people[0]["table"] if d.people else big, people), (big, large)):
+        for name, make in columns.items():
+            d.tables[table][name] = [make(i) for i in range(len(d.tables[table]))]
+            d.lookalikes.add((table, name))
+
+
 # ------------------------------------------------------------------ mess
 
 def snake(name: str) -> str:
@@ -522,11 +558,13 @@ def write(d: Data, folder: Path, messy: bool, rng: random.Random, style: int) ->
     semicolon, windows, bom = big[2], next((t for t in big if any(k[0] == t for k in d.pii)), big[0]), big[1]
     out = {t: df.copy() for t, df in d.tables.items()}
     if messy:
+        usual, own = rng, random.Random(f"lookalikes-{d.name}-{style}")  # the other columns get the same mess as without them
         for t, df in out.items():
             if len(df) < 20:
                 continue
             keys = d.key(t)
             for c in df.columns:
+                rng = own if (t, c) in d.lookalikes else usual
                 filled = df.index[df[c] != ""]
                 if c in d.pk[t] or not len(filled):
                     continue
@@ -793,6 +831,7 @@ def main() -> int:
                 rng = random.Random(f"{name}-{seed}")
                 d = DATASETS[name]()
                 plant(d, rng)
+                add_lookalikes(d, random.Random(f"lookalikes-{name}-{seed}"))
                 folder = OUT / f"{name}-{level}-{seed}"
                 write(d, folder, level == "messy", rng, seed % 3)
                 s, took = measure(d, folder)

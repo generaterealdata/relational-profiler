@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .util import n_of
-from .loader import Database, DeclaredFK, InputError, typed_from_raw, connect, qi, ql
+from .loader import Database, DeclaredFK, InputError, ReadOptions, typed_from_raw, connect, qi, ql
 from .names import id_like_name
 from .servers import FIRST_ROWS, INT_TYPES, MySQL, Postgres, Rel, Server, cell
 
@@ -130,6 +130,7 @@ class DbOptions:
     sample_method: str = "first"  # first: the first N rows; random: TABLESAMPLE SYSTEM / random key ranges
     progress: object = None  # progress.Steps
     ignore: object = None  # callable(table name) -> True: not read at all (ignore.tables of the links file)
+    mentioned: set = field(default_factory=set)  # the words in the user's own conditions, in lower case
 
 
 def _text_hint(declared: str) -> str | None:
@@ -182,7 +183,7 @@ def load_database(url: str, opts: DbOptions | None = None) -> Database:
         raise InputError("--sample must be 1 or more")
     u, server = open_server(url, opts)
     con = connect()
-    db = Database(con=con, path=u.safe(), kind=u.engine)
+    db = Database(con=con, path=u.safe(), kind=u.engine, read=ReadOptions(mentioned=opts.mentioned))
     db.server = server.server
     db.database = server.database or u.database
     db.notes += server.notes
@@ -225,6 +226,10 @@ def load_database(url: str, opts: DbOptions | None = None) -> Database:
                 f"a long time and load the server. Add --sample N to read the first N rows of each table, or --full "
                 f"to read everything.")
         keys = server.keys(opts.schemas)
+        for kind, ks, kt, cols, rs, rt, rcols in keys:
+            if kind != "p":
+                for table, columns in ((names.get((ks, kt)), cols), (names.get((rs, rt)), rcols)):
+                    db.link_columns |= {(table.lower(), c.lower()) for c in columns or [] if table and c}
         int_pk = _int_primary_keys(keys, tables)
         if opts.sample_method not in ("first", "random"):
             raise InputError("--sample-method must be first or random")
@@ -359,8 +364,9 @@ def _read_table(db: Database, server: Server, rel: Rel, name: str, limit: int | 
             if db.con.execute(f"SELECT bool_and({c} LIKE '% 00:00:00') FROM {qi(raw)}").fetchone()[0]:
                 db.con.execute(f"UPDATE {qi(raw)} SET {c} = left({c}, 10)")
     fmt = db.kind
+    part = method is not None and (rel.estimate is None or rel.estimate > n or rel.estimate == 0)  # not every row was read
     table = typed_from_raw(db.con, raw, ident, name, f"{rel.schema}.{rel.name}", fmt, text_hint=hints,
-                            declared=declared)
+                            declared=declared, text_dates=db.text_dates(name, whole=not part))
     for c in table.columns:  # the database's types say more than the values about what is an identifier
         if not c.id_like and id_like_name(c.name):
             c.id_like = True
@@ -368,7 +374,7 @@ def _read_table(db: Database, server: Server, rel: Rel, name: str, limit: int | 
         c.nullable, c.default, c.comment, c.loose_text = d.nullable, d.default, d.comment, d.loose
     table.comment = rel.comment
     table.estimated_rows = rel.estimate
-    if method is not None and (rel.estimate is None or rel.estimate > n or rel.estimate == 0):
+    if part:
         if note and note.startswith(FIRST_ROWS):  # random asked for, but the table has no key to do it with
             method = "first"
         table.sampled = {"rows_read": n, "estimated_rows": rel.estimate, "method": method, "note": note}

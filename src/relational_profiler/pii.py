@@ -13,8 +13,12 @@ Confidence:
 - high: the values match a pattern that is personal on its own (email, card number that passes Luhn, national ID,
   IP address), or match a pattern and the name says so too;
 - medium: the values match a weaker pattern (phone, person name, street address) without a name saying so, or the
-  name says so and at least half the values match;
+  name says so and at least half the values match (a date of birth: a tenth of them, in any form);
 - low: the name says so, but the values do not look like it (masked, hashed, empty, or something else).
+
+Digits with dashes, dots or spaces are phone numbers only when the column is named like one, or when nearly every value
+is written the way only phone numbers are (`_written_as_phones`): order numbers, ISBNs, ZIP+4 and dates look the same
+otherwise. A column named after a person (doctor_name, `_names_a_person`) counts only when its values look like names.
 Emails that all use the reserved example domains (example.com, .test, .invalid, ...) are marked as test data.
 """
 
@@ -23,7 +27,7 @@ from __future__ import annotations
 import re
 
 from .loader import Database, qi, ql
-from .names import normalize, singular, split_key_suffix
+from .names import PHONE_NAMES, normalize, singular, split_key_suffix, without_number
 
 LABELS = {"email": "email address", "phone": "phone number", "person_name": "person's name",
           "address": "street address", "national_id": "national ID number", "card_number": "payment card number",
@@ -33,7 +37,7 @@ PLURALS = {"email": "email addresses", "phone": "phone numbers", "person_name": 
            "ip_address": "IP addresses", "date_of_birth": "dates of birth"}
 NAME_WORDS = {
     "email": {"email", "e_mail", "mail", "email_address"},
-    "phone": {"phone", "telephone", "mobile", "cell", "fax", "tel", "phone_number", "mobile_number"},
+    "phone": {"phone", "telephone", "mobile", "cell", "fax", "tel", "phone_number", "mobile_number"} | PHONE_NAMES,
     "person_name": {"first_name", "last_name", "full_name", "surname", "given_name", "middle_name", "family_name",
                     "firstname", "lastname", "fullname", "contact_name", "customer_name", "employee_name",
                     "user_name_full", "maiden_name"},
@@ -44,11 +48,22 @@ NAME_WORDS = {
                     "aadhaar", "id_card", "id_number", "driver_license", "drivers_license", "licence_number"},
     "card_number": {"card_number", "card_no", "cc_number", "credit_card", "credit_card_number", "pan", "card_pan"},
     "ip_address": {"ip", "ip_address", "ipv4", "ipv6", "remote_addr", "remote_ip", "client_ip", "ip_addr"},
-    "date_of_birth": {"dob", "birth_date", "birthdate", "date_of_birth", "birthday", "born_on", "born"},
+    "date_of_birth": {"dob", "birth_date", "birthdate", "date_of_birth", "dateofbirth", "birthday", "birth_day", "bday", "born_on",
+                      "born", "birth", "birth_dt", "date_birth", "geburtsdatum", "fecha_nacimiento", "date_naissance",
+                      "data_nascimento"},
 }
+# These name a phone number only when the values are written like one: a contact number can also count contacts.
+MAYBE_PHONE = {"contact", "contact_no", "contact_number", "contact_num", "contact_nr", "contactno", "contactnumber", "emergency_contact",
+               "mob", "mob_no", "mobno", "ph", "ph_no", "phno", "phn", "sms", "sms_number", "hotline", "helpline"}
 PERSON_TABLES = {"customer", "employee", "user", "person", "people", "contact", "member", "patient", "student",
                  "staff", "client", "author", "driver", "owner", "guest", "subscriber", "applicant", "candidate",
                  "teacher", "account_holder", "lead", "visitor", "passenger"}
+# words for people that also name other things (an agent can be software, a tenant a company): the values must agree
+MORE_PEOPLE = {"doctor", "physician", "nurse", "instructor", "manager", "agent", "tenant", "player", "participant",
+               "recipient", "sender"}
+# <word>_name with one word per value (Alice): enough only for words that never name a company or a program
+ONLY_PEOPLE = {"person", "patient", "student", "teacher", "doctor", "physician", "nurse", "employee", "passenger", "guest",
+               "author", "applicant", "candidate", "visitor", "instructor", "participant"}
 SINGLE_NAMES = {"first_name", "last_name", "surname", "given_name", "middle_name", "family_name", "firstname",
                 "lastname", "maiden_name"}  # one word per value
 PATTERNS = {  # DuckDB regular expressions over trim(value)
@@ -57,9 +72,19 @@ PATTERNS = {  # DuckDB regular expressions over trim(value)
     "local_email": r"[^@\s]+@[^@\s.]+",
     "national_id": r"[0-9]{3}-[0-9]{2}-[0-9]{4}|[A-CEGHJ-PR-TW-Za-ceghj-pr-tw-z]{2}[0-9]{6}[A-Da-d]",
     "card_number": r"[0-9][0-9 \-]{11,21}[0-9]",
-    "ip_address": r"([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}",
-    "person_name": r"\p{Lu}[\p{L}'\-]+( \p{Lu}[\p{L}'\-]+){1,3}",
+    # IPv6: eight groups, or shortened with ::; so that a time (10:30:00) or a hardware address is not one
+    "ip_address": r"([0-9]{1,3}\.){3}[0-9]{1,3}|([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|[0-9A-Fa-f:]*::[0-9A-Fa-f:.]*",
+    # Ada Lovelace, Dr. Ada K. Lovelace, Ludwig van Beethoven, Lovelace, Ada; and names in scripts without capitals
+    "person_name": r"((Dr|Mr|Mrs|Ms|Miss|Mx|Prof|Sir|Dame|Rev)\.? )*\p{Lu}[\p{L}'’\-]+,?"
+                   r"( (\p{Lu}\.?|\p{Lu}[\p{L}'’\-]+|van|von|der|den|de|da|di|del|dos|du|la|le|bin|binti|al|el|ten|ter)){0,4}"
+                   r" (\p{Lu}[\p{L}'’\-]+)(,? (Jr|Sr|II|III|MD|PhD)\.?)?|[\p{Lo}\p{M}]{2,}([ ·・][\p{Lo}\p{M}]+){0,4}",
+    # words that companies, teams and programs have in their names
+    "company": r"(?i).*\b(inc|ltd|llc|llp|plc|corp|corporation|gmbh|ag|kg|bv|nv|sa|srl|spa|oy|ab|as|co|company|group|holdings?|"
+               r"bank|services?|solutions|systems|software|technolog(y|ies)|partners|associates|industries|agency|school|"
+               r"university|hospital|clinic|team|department|dept|unit|office|bot|driver|server|desk|support|system|admin|"
+               r"account|test|user|plan|tier|member)\b.*",
     "single_name": r"\p{Lu}[\p{L}'\-]+( \p{Lu}[\p{L}'\-]+)?",
+    "any_case": r"[\p{L}\p{M}][\p{L}\p{M}'’.\-]*,?( [\p{L}\p{M}][\p{L}\p{M}'’.\-]*,?){0,5}",  # anna garcia, for names of people only
     "mixed": r".*[0-9].*\p{L}.*|.*\p{L}.*[0-9].*",
     "address": r"(?i)[0-9]+[a-z]? [a-z].*\b(street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|way|"
                r"court|ct|place|pl|square|sq|terrace|close|crescent)\b.*",
@@ -74,23 +99,63 @@ NOT_SECRET = {"is", "has", "needs", "requires", "require", "no", "show", "allow"
 STRONG = {"email", "card_number", "national_id", "ip_address"}  # a value match alone is high confidence
 EXAMPLE_DOMAINS = r"(?i).*@([a-z0-9-]+\.)*(example\.(com|org|net)|[a-z0-9-]+\.(test|example|invalid|localhost))"
 MATCH, HALF = 0.9, 0.5
+FEW = 0.1  # a column named like a date of birth is one when at least this share of its values are dates
+_YEAR, _DAY, _SEP, _MONTH = "(1[89]|20)[0-9]{2}", "([0-2]?[0-9]|3[01])", "[-/. ]+", r"\p{L}{3,10}\.?"
+# A date in any form, valid or not (0000-00-00, 03/04/80, 12-Mar-1980, March 12, 1980, 19800312, 12031980): only for columns
+# named like a date of birth.
+DATE_IN_ANY_FORM = "|".join((
+    f"[0-9]{{4}}{_SEP}[0-9]{{1,2}}({_SEP}[0-9]{{1,2}})?([T ].*)?", f"[0-9]{{1,2}}{_SEP}[0-9]{{1,2}}{_SEP}([0-9]{{4}}|[0-9]{{2}})([T ,].*)?",
+    f"{_DAY}(st|nd|rd|th)?[-/. ]*{_MONTH}[-/., ]*([0-9]{{4}}|[0-9]{{2}})([T ].*)?", f"[0-9]{{4}}{_SEP}{_MONTH}{_SEP}[0-9]{{1,2}}([T ].*)?",
+    rf"(\p{{L}}+,? )?{_MONTH}[-/ ]*[0-9]{{1,2}}(st|nd|rd|th)?[-/, ]+([0-9]{{4}}|[0-9]{{2}})([T ].*)?",
+    f"{_YEAR}[01][0-9][0-3][0-9]", f"[0-3]?[0-9][0-3][0-9]{_YEAR}", "[0-9]{2}(0[1-9]|1[0-2])[0-3][0-9]", "0{6,8}"))
 
 
 def _name_kinds(column: str) -> set[str]:
-    n = normalize(column)
-    words = set(n.split("_"))
     out = set()
-    for kind, names in NAME_WORDS.items():
-        if n in names or any(n.endswith("_" + x) or n.startswith(x + "_") for x in names if "_" in x or len(x) > 3):
-            out.add(kind)
-        elif kind in ("email", "phone", "ip_address") and words & {x for x in names if "_" not in x}:
-            out.add(kind)
+    for n in {normalize(column), without_number(column)}:  # phone1, email_2 and address1 are named like phone, email and address
+        words = set(n.split("_"))
+        for kind, names in NAME_WORDS.items():
+            if n in names or any(n.endswith("_" + x) or n.startswith(x + "_") for x in names if "_" in x or len(x) > 3):
+                out.add(kind)
+            elif kind in ("email", "phone", "ip_address") and words & {x for x in names if "_" not in x}:
+                out.add(kind)
+            elif kind == "date_of_birth" and "dob" in words:
+                out.add(kind)
     return out
 
 
-def _person_table(table: str) -> bool:
-    t = normalize(table)
-    return any(singular(p) in PERSON_TABLES or p in PERSON_TABLES for p in [t, singular(t), t.split("_")[-1]])
+def _named_exactly(column: str, names: set) -> bool:
+    """The name ends with one of these (home_phone_no, phone2), so the column holds the thing itself, not a count of it."""
+    n = without_number(column)
+    n = re.sub(r"_(no|nr|num|number)$", "", n) if n not in names else n
+    return n in names or any(n.endswith("_" + x) for x in names)
+
+
+def _person_table(table: str, words: set = PERSON_TABLES) -> bool:
+    t = re.sub(r"(?<=[a-z])(_?[0-9]+)+$", "", normalize(table))  # contacts_2025
+    return any(singular(p) in words or p in words for p in [t, singular(t), t.split("_")[-1]])
+
+
+def _names_a_person(column: str, words: set) -> bool:
+    """patient_name, attending_doctor_name, account_holder_name; not product_name, team_name or file_name."""
+    n = without_number(column)
+    who = n[:-5] if n.endswith("_name") else ""
+    return bool(who) and (who in words or any(who.endswith("_" + w) for w in words))
+
+
+def person_table(table: str) -> bool:
+    """A table of people by its name: customers, app_users, doctors."""
+    return _person_table(table, PERSON_TABLES | MORE_PEOPLE)
+
+
+def _people_by_value(t, column: str, s: dict) -> bool:
+    """The column is named after people (doctor_name; or name, in a table of doctors) and its values are such names."""
+    named = _names_a_person(column, PERSON_TABLES | MORE_PEOPLE)
+    if not named and not (without_number(column) == "name" and _person_table(t.name, MORE_PEOPLE)):
+        return False
+    if s.get("company", 0.0) >= 0.1:
+        return False
+    return s.get("person_name", 0.0) >= HALF or (_names_a_person(column, ONLY_PEOPLE) and s.get("any_case", 0.0) >= MATCH)
 
 
 def _about_people(t) -> bool:
@@ -134,22 +199,61 @@ def detect(db: Database) -> dict[tuple[str, str], dict]:
                 out[(t.name, c.name)] = _flag("secret", "high", [f"the name '{c.name}' says so"], None)
                 continue
             by_name = _name_kinds(c.name)
-            if normalize(c.name) in ("full_name", "fullname") and not _about_people(t):
+            if without_number(c.name) in ("full_name", "fullname") and not _about_people(t):
                 by_name.discard("person_name")  # teams and engines have full names too
-            if c.name.lower() == "name" and _person_table(t.name):
+            if without_number(c.name) == "name" and _person_table(t.name):
                 by_name.add("person_name")
             if c.kind in ("date", "timestamp"):
                 if "date_of_birth" in by_name:
                     out[(t.name, c.name)] = _flag("date_of_birth", "high",
                                                   [f"the name '{c.name}' says it is a date of birth"], None)
                 continue
-            if c.db_type != "VARCHAR":
+            if "date_of_birth" in by_name:
+                share = _share_like(db, t, c, DATE_IN_ANY_FORM)
+                if share >= FEW:
+                    out[(t.name, c.name)] = _flag("date_of_birth", "high" if share >= MATCH else "medium", [
+                        f"{share * 100:.0f}% of the values are written like dates", f"the name '{c.name}' says it is a date of birth"], share)
+                    continue
+            if _named_exactly(c.name, MAYBE_PHONE) and _phones_by_value(db, t, c):
+                by_name.add("phone")
+            if c.db_type != "VARCHAR":  # a phone number that was stored as a number: 9876543210
+                if c.kind in ("integer", "decimal") and _named_exactly(c.name, NAME_WORDS["phone"] | MAYBE_PHONE) \
+                        and _phones_by_value(db, t, c):
+                    out[(t.name, c.name)] = _flag("phone", "high", ["the values are numbers as long as phone numbers",
+                                                                    f"the name '{c.name}' says so"], None)
                 continue
             s = shares.get(c.name, {})
+            if "person_name" not in by_name and _people_by_value(t, c.name, s):
+                by_name.add("person_name")
             found = _judge(db, t, c.name, by_name, s)
             if found:
                 out[(t.name, c.name)] = found
     return out
+
+
+def _as_written(c) -> str:
+    """The values as text; whole numbers stored as decimals (19800312.0) without their .0."""
+    q = qi(c.name)
+    return f"trim(CAST({f'TRY_CAST({q} AS HUGEINT)' if c.kind == 'decimal' and not c.is_text else q} AS VARCHAR))"
+
+
+def _share_like(db: Database, t, c, rx: str) -> float:
+    n, like = db.con.execute(f"SELECT count(v), count(*) FILTER (WHERE regexp_full_match(v, {ql(rx)})) FROM (SELECT {_as_written(c)} AS v "
+                             f"FROM {t.sql}) WHERE v <> ''").fetchall()[0]
+    return like / n if n else 0.0
+
+
+def _phones_by_value(db: Database, t, c) -> bool:
+    """For a name that alone does not settle it: nearly every value has as many digits as a phone number and is written like
+    one. Plain digits must not be a running number, and 2025-48213 is not a phone number."""
+    phone = f"regexp_full_match(v, {ql(PATTERNS['phone'])}) AND length(regexp_replace(v, '[^0-9]', '', 'g')) <= 15"
+    n, written, plain, different, low, high = db.con.execute(
+        f"SELECT count(v), count(*) FILTER (WHERE {phone} AND NOT regexp_matches(v, '^((19|20)[0-9]{{2}}[-. /]|[0-9]+$)')), "
+        f"count(*) FILTER (WHERE regexp_full_match(v, '[0-9]{{8,15}}')), count(DISTINCT v) FILTER (WHERE regexp_full_match(v, '[0-9]{{8,15}}')), "
+        f"min(TRY_CAST(v AS HUGEINT)), max(TRY_CAST(v AS HUGEINT)) FROM (SELECT {_as_written(c)} AS v FROM {t.sql}) WHERE v <> ''").fetchall()[0]
+    if plain and (different < 2 or high - low < 10 * different):
+        plain = 0
+    return bool(n) and (written + plain) / n >= MATCH
 
 
 def _shares(db: Database, t, cols) -> dict:
@@ -190,8 +294,8 @@ def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
         named = kind in by_name
         if kind == "email" and named and share < MATCH:
             share += s.get("local_email", 0.0)  # name@intranet: an address without a dot, when the name says e-mail
-        if kind == "person_name" and normalize(col) in SINGLE_NAMES:
-            share = s.get("single_name", 0.0)  # first_name, last_name: one word per value
+        if kind == "person_name" and without_number(col) in SINGLE_NAMES:
+            share = max(s.get("single_name", 0.0), s.get("any_case", 0.0))  # first_name, last_name: one word per value
         if kind == "address" and named and share < HALF and s.get("mixed", 0.0) >= HALF:
             # free-form addresses (Av. Brigadeiro Faria Lima, 2170): named so, text with numbers: medium at most
             mixed = s["mixed"]
@@ -204,7 +308,7 @@ def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
         if kind == "card_number" and share >= HALF:
             share = share * _luhn_share(db, t, col)
         if kind == "phone" and not named and share >= MATCH:
-            share = share if _formatted_phones(db, t, col) else 0.0  # plain numbers are ids, not phones
+            share = share if _written_as_phones(db, t, col) else 0.0
         if kind == "person_name" and not named:
             share = 0.0  # capitalised words alone are not enough: names of products, cities, ...
         conf = None
@@ -213,10 +317,12 @@ def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
             conf = "high"
         elif share >= MATCH or (named and share >= HALF):
             conf = "medium"
+        elif kind == "person_name" and named and s.get("any_case", 0.0) >= MATCH and _names_a_person(col, ONLY_PEOPLE):
+            conf, share = "medium", s["any_case"]  # patient_name: Alice, Bruno; anna garcia
         if share >= HALF:
             reasons.append(f"{share * 100:.0f}% of the values look like {PLURALS[kind]}")
         if named:
-            reasons.append(f"a '{col}' column in a table of people ({t.name})" if normalize(col) == "name"
+            reasons.append(f"a '{col}' column in a table of people ({t.name})" if without_number(col) == "name"
                            else f"the name '{col}' says so")
         if conf:
             test = kind == "email" and s.get("example", 0.0) >= MATCH
@@ -242,13 +348,40 @@ def _luhn_share(db: Database, t, col: str) -> float:
     return (sum(1 for d in digits if _luhn(d)) / len(rows)) if rows else 0.0
 
 
-def _formatted_phones(db: Database, t, col: str) -> bool:
-    """Most values carry phone formatting (+, spaces, dashes, brackets) and 7 to 15 digits."""
-    n, ok = db.con.execute(
-        f"SELECT count(*), count(*) FILTER (WHERE regexp_matches(trim(CAST({qi(col)} AS VARCHAR)), '[ ()+.\\-]') AND "
-        f"length(regexp_replace(CAST({qi(col)} AS VARCHAR), '[^0-9]', '', 'g')) BETWEEN 7 AND 15) "
-        f"FROM {t.sql} WHERE {qi(col)} IS NOT NULL").fetchone()
-    return bool(n) and ok / n >= MATCH
+# Ways of writing that phone numbers have and codes, dates and ranges do not.
+PHONE_PLUS = r"\+[0-9(][0-9 ().\-]{6,20}[0-9]"  # +44 20 7946 0958
+PHONE_BRACKETS = r"(\+?[0-9]{1,3}[ .\-]?)?\([0-9]{2,5}\)[ .\-]?[0-9][0-9 .\-]{4,}"  # (212) 555-0123, (02) 9999 1234
+PHONE_3_3_4 = r"(1[ .\-])?[2-9][0-9]{2}[ .\-][2-9][0-9]{2}[ .\-][0-9]{4}"  # 212-555-0123: neither part starts with 0 or 1
+PHONE_PAIRS = r"0[1-9]([ .\-][0-9]{2}){4}"  # 01 23 45 67 89
+PHONE_ZERO = r"0{1,2}[1-9][0-9]{0,3}([ .\-][0-9]{2,8}){1,4}"  # 020 7946 0958, 0161 496 0000
+
+
+def _written_as_phones(db: Database, t, col: str) -> bool:
+    """Nearly every value is written the way only phone numbers are: a leading +, an area code in brackets, a well-known
+    layout, or a leading 0 with groups of different lengths. Numbers with a leading 0 that all share one layout are a
+    code (0012-3456), and a year or a date in front is an order number or a date."""
+    v = "v"
+    digits = f"length(regexp_replace({v}, '[^0-9]', '', 'g'))"
+
+    def like(rx: str) -> str:
+        return f"regexp_full_match({v}, {ql(rx)})"
+
+    sure = (f"({like(PHONE_PLUS)} AND {digits} BETWEEN 8 AND 15 AND NOT {like('[+][0-9]*[.][0-9]+')}) OR "
+            f"({like(PHONE_BRACKETS)} AND {digits} BETWEEN 7 AND 15 AND NOT regexp_matches({v}, '[(](19|20)[0-9]{{2}}[)]')) OR "
+            f"{like(PHONE_3_3_4)} OR {like(PHONE_PAIRS)}")
+    zero = (f"{like(PHONE_ZERO)} AND {digits} BETWEEN 9 AND 15 AND NOT "
+            f"regexp_matches({v}, '^[0-9]{{1,2}}[.\\- ][0-9]{{1,2}}[.\\- ][0-9]{{4}}')")
+    rows = db.con.execute(
+        f"SELECT kind, count(*) FROM (SELECT CASE WHEN {sure} THEN 'phone' WHEN {zero} THEN regexp_replace({v}, '[0-9]', '9', 'g') "
+        f"END AS kind FROM (SELECT trim(CAST({qi(col)} AS VARCHAR)) AS v FROM {t.sql} WHERE {qi(col)} IS NOT NULL)) "
+        f"GROUP BY 1").fetchall()
+    n = {k: c for k, c in rows}
+    total, phones = sum(n.values()), n.pop("phone", 0)
+    n.pop(None, None)
+    layouts = sum(n.values())
+    if layouts and (phones >= 0.1 * total or max(n.values()) < MATCH * layouts):
+        phones += layouts
+    return bool(total) and phones / total >= MATCH
 
 
 def values_hidden(c, table: str, db: Database) -> str | None:

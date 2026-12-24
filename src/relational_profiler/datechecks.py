@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 
 from .keys import Link
-from .loader import Column, Database, InputError, Table, qi
+from .loader import Column, Database, InputError, Table, as_text, qi
 from .names import normalize, table_stems
 from .util import json_value, n_of, rnd
 
@@ -111,6 +111,8 @@ def auto_specs(db: Database, links: list[Link]) -> list[DateSpec]:
         if not l.accepted or l.composite or l.child_table == l.parent_table:
             continue
         ct, pt = db.table(l.child_table), db.table(l.parent_table)
+        if ct.column(l.child_column).kind in DATE_KINDS:
+            continue  # linked by the day itself (to a calendar): its dates are not older or newer
         parents = sorted((r, c.position, c) for c in _dated(pt) if (r := _creation_rank(pt, c)) is not None)
         children = sorted((r, c.position, c) for c in _dated(ct) if (r := _event_rank(ct, c)) is not None)
         if not parents or not children:
@@ -194,7 +196,7 @@ def run_date_checks(db: Database, links: list[Link], specs: list[DateSpec] | Non
 
 
 def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidden: set) -> dict:
-    from .sqltext import sql_name, sql_table
+    from .sqltext import sql_dates_apart, sql_join, sql_name, sql_table
 
     lt, et = db.table(s.later_table), db.table(s.earlier_table)
     lc, ec = lt.column(s.later_column), et.column(s.earlier_column)
@@ -202,19 +204,21 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
     typ = "DATE" if as_date else "TIMESTAMP"
     later, earlier = f"CAST(c.{qi(lc.name)} AS {typ})", f"CAST(p.{qi(ec.name)} AS {typ})"
     # whole seconds: DuckDB 1.x (the newest on Python 3.10) does not take a decimal number of days
-    tol = f" - INTERVAL {int(round(s.tolerance_days * 86400))} SECOND" if s.tolerance_days else ""
+    seconds = int(round(s.tolerance_days * 86400))
+    tol = f" - INTERVAL {seconds} SECOND" if seconds else ""
     same = lt.name == et.name
     key_col = child_keys.get(lt.name)
     if same:
         frm = f"FROM {lt.sql} c"
         earlier = earlier.replace("p.", "c.")
-        pair = ""
+        pair = "none needed"
     else:
         link = s.link
         child_is_later = link.child_table == lt.name
         lk, ek = (link.child_column, link.parent_column) if child_is_later else (link.parent_column, link.child_column)
-        frm = (f"FROM {lt.sql} c JOIN {et.sql} p ON CAST(p.{qi(ek)} AS VARCHAR) = CAST(c.{qi(lk)} AS VARCHAR)")
-        pair = (lk, ek)
+        lk, ek = lt.column(lk), et.column(ek)
+        frm = f"FROM {lt.sql} c JOIN {et.sql} p ON {as_text(ek, lk)('p.')} = {as_text(lk, ek)('c.')}"
+        pair = sql_join(lk, ek)
     both = f"c.{qi(lc.name)} IS NOT NULL AND {'c' if same else 'p'}.{qi(ec.name)} IS NOT NULL"
     bad = f"{later} < {earlier}{tol}"
     compared, violations = db.con.execute(
@@ -233,18 +237,22 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
         max_days = db.con.execute(
             f"SELECT max(date_diff('day', CAST({later} AS DATE), CAST({earlier} AS DATE))) {frm} "
             f"WHERE {both} AND {bad}").fetchone()[0]
-    # portable SQL that lists the rows to fix
-    if same:
+    # portable SQL that lists the rows to fix; none when dates kept as text cannot be converted safely there
+    pair_sql = sql_dates_apart(lc, ec, seconds, "c.", "c." if same else "p.")
+    first = f"c.{sql_name(key_col)}" if key_col else pair_sql and pair_sql[0]
+    if pair_sql is None or pair is None:
+        sql = None
+    elif same:
         sql = "\n".join(["SELECT c.*", f"FROM {sql_table(lt.name)} c",
-                         f"WHERE c.{sql_name(lc.name)} < c.{sql_name(ec.name)}",
-                         f"ORDER BY c.{sql_name(key_col or lc.name)};"])
+                         f"WHERE {pair_sql[0]} < {pair_sql[1]}",
+                         f"ORDER BY {first};"])
     else:
         sql = "\n".join([
             f"SELECT c.*, p.{sql_name(ec.name)} AS {sql_name(et.name + '_' + ec.name)}",
             f"FROM {sql_table(lt.name)} c",
-            f"JOIN {sql_table(et.name)} p ON p.{sql_name(pair[1])} = c.{sql_name(pair[0])}",
-            f"WHERE c.{sql_name(lc.name)} < p.{sql_name(ec.name)}",
-            f"ORDER BY c.{sql_name(key_col or lc.name)};"])
+            f"JOIN {sql_table(et.name)} p ON {pair}",
+            f"WHERE {pair_sql[0]} < {pair_sql[1]}",
+            f"ORDER BY {first};"])
     sid = f"{lt.name}.{lc.name} >= {et.name}.{ec.name}"
     share = violations / compared if compared else None
     if not compared:

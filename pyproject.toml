@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "relational-profiler"
 dynamic = ["version"]
-description = "Understand a whole database, not one table: find broken links and wrong totals, see charts and statistics, write documentation, compare runs."
+description = "Check a whole database for broken links, wrong totals and duplicates. Free data profiler for CSV, Excel, SQLite, PostgreSQL, MySQL, SQL Server and Oracle."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "GenerateRealData", email = "support@generaterealdata.com" }]
-keywords = ["data profiling", "data dictionary", "database documentation", "exploratory data analysis", "foreign keys", "orphans", "data quality", "er diagram", "duckdb", "csv", "parquet", "sqlite", "postgresql", "mysql", "mariadb", "sql server", "oracle"]
+keywords = ["data profiler", "database profiler", "data profiling", "data dictionary", "database documentation", "exploratory data analysis", "foreign keys", "orphans", "data quality", "er diagram", "duckdb", "csv", "parquet", "sqlite", "postgresql", "mysql", "mariadb", "sql server", "oracle"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",

@@ -4,7 +4,7 @@ profile() finds problems, explore() shows charts and statistics, write_docs() wr
 The package describes data; it never generates data and makes no masked copies of it. Nothing is sent anywhere.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = ["__version__", "explore", "profile", "write_docs"]
 

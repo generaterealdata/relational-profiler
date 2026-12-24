@@ -2,8 +2,10 @@
 found; look-alikes that are different people or companies must not be."""
 
 import itertools
+import sqlite3
 
 import jsonschema
+import pytest
 
 from relational_profiler import profile
 from relational_profiler.cli import main
@@ -132,3 +134,87 @@ def test_names_without_a_number_can_be_compared():
 
     numbers = duckdb.connect().execute(f"SELECT {_digits('v')} FROM (VALUES ('john smith'), ('bolt 10 x 5'), (NULL)) t(v)")
     assert [r[0] for r in numbers.fetchall()] == ["", "10 5", ""]
+
+
+def test_order_numbers_and_dates_are_not_phones_here(folder):
+    """Two people with the same name are not joined by an order number, a period or a ZIP+4 that both happen to share,
+    and different ones do not speak against a pair."""
+    rows = []
+    for i in range(1, 101):
+        f, l = _person(i)
+        rows.append([str(i), f"{f} {l}", f"{f.lower()}.{l.lower()}{i}@mailbox.net", f"2025-{48213 + i}", "2019-2024", f"{12345 + i}-6789"])
+    f5, l5 = _person(5)
+    f7, l7 = _person(7)
+    rows.append(["101", f"{f5} {l5}", "someone.else@mailbox.net", rows[4][3], "2019-2024", rows[4][5]])  # a namesake
+    rows.append(["102", f"{f7} {l7[:-1]}", rows[6][2], "2025-99999", "2019-2024", "99999-1111"])  # a typo, the same e-mail
+    write_csv(folder, "customers", ["customer_id", "full_name", "email", "order_number", "period", "zip4"], rows)
+    r = _dups(profile(folder))
+    assert [sorted(map(str, g["keys"])) for g in r["groups"] if g["confidence"] == "high"] == [["102", "7"]]
+    assert "phone" not in str([g["matched"] for g in r["groups"]])
+
+
+def contact_list(folder, name, share, more=None, n=200):
+    """n rows, of which this share is somebody who is there already, with other capitals."""
+    again = int(n * share)
+    rows = []
+    for i in range(1, n + 1):
+        j = i if i <= n - again else i - (n - again)
+        f, l = FIRST[j % 12], LAST[j // 12 % 10]
+        rows.append([str(i), f"{f} {l} {'jr' if j > 120 else ''}".strip().upper() if i != j else f"{f} {l} {'jr' if j > 120 else ''}".strip(),
+                     f"p{j}@mailbox.net", *(f(i) for f in (more or {}).values())])
+    write_csv(folder, name, ["id", "customer_name", "email", *(more or {})], rows)
+
+
+CRM = {"created_at": lambda i: f"2025-01-{i % 28 + 1:02d}", "owner_id": lambda i: str(i % 5), "city": lambda i: ["Oslo", "Moss", "Bergen"][i % 3],
+       "last_order_date": lambda i: f"2025-02-{i % 27 + 1:02d}", "lifetime_value": lambda i: str(i * 1.5), "external_id": lambda i: str(i * 17)}
+
+
+@pytest.mark.parametrize("more", [None, CRM], ids=["plain", "crm"])
+@pytest.mark.parametrize("share", [0.15, 0.3])
+def test_many_duplicates_in_a_contact_list(folder, share, more):
+    """The name of the table does not matter, and neither does how many there are."""
+    names = ("customer_master", "mailing_list", "contacts_2025", "crm_export")
+    for name in names:
+        contact_list(folder, name, share, more)
+    p = profile(folder)
+    for name in names:
+        r = _dups(p, name)
+        assert (r["duplicate_rows"], r["confidence"]) == (200 * share, "high"), name
+
+
+def test_people_named_in_a_table_about_something_else(folder, capsys):
+    """The same patient in many appointments, the same customer in many sales: that is what those tables are for. They are
+    left out because of a date, an amount or a link that belongs to the event, and the report says so."""
+    names = [f"{f} {l}" for f, l in PEOPLE[:40]]
+    more = {"appointments": ("starts", lambda i: f"2025-01-{i % 28 + 1:02d}"), "sales": ("amount", lambda i: str(i)),
+            "enrolments": ("course_id", lambda i: str(i * 7 % 11 + 1)), "book7": ("paid_on", lambda i: f"2025-01-{i % 28 + 1:02d}")}
+    for table, (column, value) in more.items():
+        write_csv(folder, table, ["row_id", "customer_name", "customer_phone", "customer_email", column],
+                  [[str(i), names[i % 40], f"+47 912 34 {i % 40:03d}", f"c{i % 40}@mailbox.net", value(i)] for i in range(1, 201)])
+    p = profile(folder)
+    jsonschema.validate(p.data, schema())
+    assert not p.data["duplicates"]
+    for t in p.data["tables"]:
+        column = more[t["name"]][0]
+        [note] = t["warnings"]
+        assert note.startswith("Not searched for duplicates: of 400 pairs of rows with the same person, 400 differ in " + column)
+        assert note in p.markdown()
+        assert f"<code>{t['name']}</code>: n{note[1:]}" in p.html()
+    assert {f["severity"] for f in p.data["findings"] if "Not searched" in f["message"]} == {"note"}
+
+
+def test_a_birth_date_that_is_no_date_confirms_nothing(tmp_path):
+    con = sqlite3.connect(tmp_path / "t.sqlite")
+    con.execute("CREATE TABLE people (person_id INTEGER PRIMARY KEY, full_name TEXT, birth_date TEXT)")
+    for i in range(1, 101):
+        f, l = _person(i)
+        con.execute("INSERT INTO people VALUES (?, ?, ?)", (i, f"{f} {l}", f"19{50 + i % 50}-{i % 12 + 1:02d}-{i % 28 + 1:02d}"))
+    f3, l3 = _person(3)
+    f4, l4 = _person(4)
+    con.executemany("INSERT INTO people VALUES (?, ?, ?)", [
+        (101, f"{f3} {l3}", "1953-04-04"), (102, "Nora Quist", "not known"), (103, "Nora Quist", "not known"),
+        (104, "Omar Reyes", "0000-00-00"), (105, "Omar Reyes", "0000-00-00"), (106, f"{f4} {l4}", "1999-01-01")])
+    con.commit()
+    con.close()
+    r = _dups(profile(tmp_path / "t.sqlite"), "people")
+    assert [g["keys"] for g in r["groups"]] == [["3", "101"]] or [g["keys"] for g in r["groups"]] == [[3, 101]]

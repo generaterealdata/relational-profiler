@@ -12,7 +12,9 @@ All numbers come from [scripts/test_bench.py](../scripts/test_bench.py) and
 Real sample databases and open data, written as plain CSV files (which declare no keys), with errors planted in known
 places: links that point nowhere, changed totals, dates in the wrong order, wrong cities for a postal code, typos,
 empty dates on shipped orders, overlapping rentals, customers entered twice in eight different ways. The right answers are
-worked out separately, without using any of the package's own checks. Each number is the sum of three runs with
+worked out separately, without using any of the package's own checks. Every dataset also gets nine columns that are easy to
+take for phone numbers and are not: order and invoice numbers, ISBNs, ZIP+4 codes, part numbers, periods, time slots and dates
+kept as text. Each number is the sum of three runs with
 different random errors.
 
 **Datasets kept aside** while the checks were improved ("held-out")
@@ -82,6 +84,8 @@ was changed because of a case in them. Trust those more. What you should know ab
 - **Overlapping periods** are measured on one dataset only (Sakila's rentals), and **limits inside a row** (a discount above
   the price) on none: no dataset here has such columns. Both are covered by the package's own tests.
 - Personal data of the rarer kinds (card numbers, national IDs, IP addresses) is not in these datasets.
+- Dates kept as text in a database: these runs read CSV files. The package's own tests cover SQLite, DuckDB, Parquet, SQL
+  dumps, DataFrames and the five database servers.
 - Links that a sampled run finds: see [Large files](large-files.md).
 
 ## Real databases as they are

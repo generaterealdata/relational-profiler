@@ -70,3 +70,11 @@ def folder(tmp_path: Path) -> Path:
     d = tmp_path / "data"
     d.mkdir()
     return d
+
+
+@pytest.fixture
+def date_config(tmp_path: Path) -> Path:
+    """The links file for the tables of test_sql_rows.py."""
+    from test_sql_rows import CONFIG
+    (tmp_path / "links.yml").write_text(CONFIG, encoding="utf-8")
+    return tmp_path / "links.yml"

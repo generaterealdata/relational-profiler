@@ -6,6 +6,12 @@ The same person or company entered more than once: "Jon Smith" and "John Smith" 
 an e-mail address, a phone number, a national ID, a date of birth or a street address. A table of names alone is not
 searched: two people may share a name, and nothing could settle it.
 
+**Tables about something else.** In a table of sales or appointments the same person belongs in many rows. The profiler sees that
+in the data: the rows that name the same person differ in a column that belongs to the event, such as a date, an amount or the link
+to a course. When at least half of the matching pairs differ in one, the table is left out, and the report says so with the
+columns. Columns about the person or the record (`created_at`, `last_order_date`, `owner_id`) do not count. In a table named after
+people or companies, such as `customers`, every match is reported.
+
 **When two rows count as the same.** All of these must hold:
 
 - the names are nearly the same. Case, accents, punctuation, spacing and word order do not count ("Smith, John" is

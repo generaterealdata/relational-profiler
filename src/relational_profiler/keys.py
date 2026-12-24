@@ -14,17 +14,23 @@ Guards against the 1..N trap: whole numbers (and a few short text values) overla
 enough: the score is capped at 0.30 with no name support (the candidate is rejected) and at 0.50 with weak
 support (it stays a "possible" link). Distinctive text values (`CUST-0012`, UUIDs, e-mails) contained in another
 table's key are real evidence even without name support; their score is capped at 0.75.
+
+Dates are keys too, but link by rules of their own (datekeys.py).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .datekeys import DATE_KINDS, date_links, day_table, holds_dates, is_birth_date, mark_id_dates
 from .loader import Column, Database, InputError, Table, qi
 from .names import WEAK_TABLE_NAME, contact_name, is_generic, name_support, normalize, singular, split_key_suffix, table_stems
 from .util import n_of, percent, rnd
 
 KEY_KINDS = ("integer", "text")
+NO_KEY_WARNING = "No single column is unique and never empty, so this table has no key."
+NO_KEY_LEFT_WARNING = ("The columns that are unique and never empty hold amounts, long texts or birth dates, which are not used as "
+                       "keys, so this table has no key.")
 MAX_KEY_LENGTH = 100  # longer text is free text, not a key
 POSSIBLE_FLOOR = 0.35
 POSSIBLE_MIN_OVERLAP = 0.5
@@ -54,6 +60,7 @@ class KeyCandidate:
     reasons: list[str]
     declared: bool = False
     chosen: bool = False
+    day_table: str | None = None  # a date: what makes this a table with one row per day (datekeys.day_table)
 
 
 @dataclass
@@ -96,14 +103,18 @@ class Link:
 
 def _key_eligible(t: Table, c: Column) -> bool:
     p = c.profile
-    if not p or t.row_count == 0 or c.kind not in KEY_KINDS:
+    if not p or t.row_count == 0 or c.kind not in KEY_KINDS + DATE_KINDS or is_birth_date(c):
         return False
     if c.is_text and p["length"] and p["length"]["max"] > MAX_KEY_LENGTH:
         return False
-    return p["unique"] and p["nulls"] == 0
+    return _one_per_row(c)
 
 
-def _pk_name_score(t: Table, c: Column) -> tuple[float, str]:
+def _one_per_row(c: Column) -> bool:
+    return bool(c.profile and c.profile["unique"] and c.profile["nulls"] == 0)
+
+
+def _pk_name_score(t: Table, c: Column, days: str | None = None) -> tuple[float, str]:
     n = normalize(c.name)
     stem, suf = split_key_suffix(c.name)
     if n == "id":
@@ -114,12 +125,17 @@ def _pk_name_score(t: Table, c: Column) -> tuple[float, str]:
         return 0.8, f"named '{c.name}'"
     if suf:
         return 0.6, "named like a key"
+    if days:
+        return 0.5, "the table has one row per day"
+    if holds_dates(c):  # any other column is a better key than a time that happens to be different in every row
+        return 0.05, "a date that is different in every row"
     return 0.2, "unique, but not named like a key"
 
 
 def find_primary_keys(db: Database) -> dict[str, list[KeyCandidate]]:
     """Candidate keys per table, best first; the first one is the table's chosen key."""
     out: dict[str, list[KeyCandidate]] = {}
+    mark_id_dates(db)
     for t in db.tables:
         cands = []
         declared = t.declared_pk[0] if len(t.declared_pk) == 1 else None
@@ -127,19 +143,22 @@ def find_primary_keys(db: Database) -> dict[str, list[KeyCandidate]]:
             eligible = _key_eligible(t, c)
             if not eligible and c.name != declared:
                 continue
-            ns, why = _pk_name_score(t, c)
+            clean = _one_per_row(c)
+            days = day_table(db, t, c) if clean and holds_dates(c) else None
+            ns, why = _pk_name_score(t, c, days)
             score = ns + (0.15 if c.position == 0 else 0.05 if c.position == 1 else 0.0)
             score += 0.05 if c.kind == "integer" else 0.0
-            reasons = ["unique and never empty" if eligible else "declared, but NOT unique and non-empty in the data",
+            reasons = ["unique and never empty" if clean else "declared, but NOT unique and non-empty in the data",
                        why]
             if c.position == 0:
                 reasons.append("first column")
             if t.row_count == 0:
                 reasons[0] = "the table is empty"
-            kc = KeyCandidate(t.name, c.name, rnd(min(score, 1.0), 3), reasons, declared=(c.name == declared))
+            kc = KeyCandidate(t.name, c.name, rnd(min(score, 1.0), 3), reasons, declared=(c.name == declared),
+                              day_table=days)
             if kc.declared:
                 kc.reasons.insert(0, "declared primary key")
-                if not eligible and t.row_count > 0:  # an empty table breaks no key
+                if not clean and t.row_count > 0:  # an empty table breaks no key
                     p = c.profile or {}
                     dup = (p.get("rows", 0) - p.get("nulls", 0)) - p.get("distinct", 0)
                     t.warnings.append(
@@ -151,7 +170,7 @@ def find_primary_keys(db: Database) -> dict[str, list[KeyCandidate]]:
         if cands:
             cands[0].chosen = True
         elif t.row_count > 0 and len(t.declared_pk) <= 1:
-            t.warnings.append("No single column is unique and never empty, so this table has no key.")
+            t.warnings.append(NO_KEY_LEFT_WARNING if any(map(_one_per_row, t.columns)) else NO_KEY_WARNING)
         out[t.name] = cands
     return out
 
@@ -239,11 +258,16 @@ def find_links(db: Database, keys: dict[str, list[KeyCandidate]], min_score: flo
     fk_children = {(fk.child_table, c) for fk in db.declared_fks for c in fk.child_columns}
     for tname, cands in keys.items():
         for k in cands:
+            if tables[tname].column(k.column).kind in DATE_KINDS:
+                continue  # datekeys.date_links
             if (tname, k.column) in fk_children and not k.chosen:
                 continue
             if (tname, k.column) not in seen and not ignored(tname, k.column):
                 seen.add((tname, k.column))
                 parents.append((tables[tname], tables[tname].column(k.column)))
+    # text ids that hold days (day_id 2025-03-14) in a table with one row per day that is no calendar
+    daily = {(t, k.column) for t, ks in keys.items() for k in ks
+             if holds_dates(tables[t].column(k.column)) and k.day_table != "calendar" and (k.day_table or k.declared)}
     declared = _resolve_declared(db)
     configured = _resolve_accept(db, keys, accept)
     for d in declared + [c[:4] for c in configured]:
@@ -288,10 +312,12 @@ def find_links(db: Database, keys: dict[str, list[KeyCandidate]], min_score: flo
                     f"GROUP BY 1").fetchall())
                 cd = cc.distinct
                 for i, (pt, pc) in enumerate(parents):
-                    if pt.name == ct.name and pc.name == cc.name:
+                    if pt.name == ct.name and pc.name == cc.name or pc.kind in DATE_KINDS:
                         continue
                     e, nm, z = exact.get(i, 0), norm.get(i, 0), zero.get(i, 0)
                     ns, nreason = name_support(ct.name, cc.name, pt.name, pc.name)
+                    if holds_dates(cc) and holds_dates(pc) and (ns < 0.5 or (pt.name, pc.name) in daily):
+                        continue  # the same days say nothing: datekeys.date_links
                     if ns == WEAK_TABLE_NAME and cc.kind != "text":
                         ns, nreason = 0.0, "the names give no support"  # units_on_order is a count, not an order
                     other = names_other[i]
@@ -317,6 +343,7 @@ def find_links(db: Database, keys: dict[str, list[KeyCandidate]], min_score: flo
                     computed[(ct.name, cc.name, pt.name, pc.name)] = comp
         for tmp in ("__rp_kv", "__rp_kn", "__rp_kz", "__rp_cv"):
             con.execute(f"DROP TABLE IF EXISTS {tmp}")
+    date_links(db, keys, declared + [c[:4] for c in configured], ignored, confirm, computed)
 
     return _assign_status(keys, declared, computed, min_score, configured, list(reject))
 
@@ -552,7 +579,8 @@ def _assign_status(keys, declared, computed, min_score, configured=(), reject=()
         best_id = None
         for key, comp in items:
             s = comp["score"]
-            if s >= min_score and not best_taken:
+            good = s >= min_score and not comp.get("held")
+            if good and not best_taken:
                 link = _make_link(key, comp, "inferred")
                 inferred.append(link)
                 best_taken = True
@@ -565,10 +593,12 @@ def _assign_status(keys, declared, computed, min_score, configured=(), reject=()
                     continue
                 # a column that already has a link: list only alternatives that are as good as a link, and not
                 # columns that are themselves references (customer.store_id -> staff.store_id: found on Sakila)
-                if best_taken and (s < min_score or comp.get("parent_ref")):
+                if best_taken and (not good or comp.get("parent_ref")):
                     continue
                 link = _make_link(key, comp, "possible")
-                if s >= min_score:
+                if comp.get("held"):
+                    link.note = "dates are linked by themselves only to a calendar; if this is a link, accept it in relational-profiler.yml"
+                elif good:
                     link.note = ("another parent fits this column better: "
                                  + (best_id or "the declared foreign key"))
                 else:
@@ -657,4 +687,4 @@ def _names_parent(l: Link) -> bool:
 
 
 __all__ = ["KeyCandidate", "Link", "find_primary_keys", "find_links", "DEFAULT_MIN_SCORE", "ACCEPTED_STATUSES",
-           "STATUSES", "is_generic"]
+           "NO_KEY_WARNING", "NO_KEY_LEFT_WARNING", "STATUSES", "is_generic"]

@@ -1,5 +1,8 @@
+import random
+
 import pytest
 
+from relational_profiler import profile
 from relational_profiler.columns import profile_columns
 from relational_profiler.health import check_links
 from relational_profiler.keys import find_links, find_primary_keys
@@ -161,3 +164,69 @@ def test_parsers():
         parse_where("no colon")
     with pytest.raises(InputError):
         parse_total_spec("orders.total")
+
+
+# ---------------------------------------------------------------- pairs whose names share no word
+
+def loose(folder, parent_column, child_column, make, extra=()):
+    """100 orders with 1 to 4 lines each. make(i) gives the total and the rows of the child columns."""
+    orders, items = [], []
+    for i in range(1, 101):
+        total, lines = make(i)
+        orders.append([str(i), f"{total:.2f}"])
+        items += [[f"{i}-{j}", str(i), *map(str, x)] for j, x in enumerate(lines)]
+    write_csv(folder, "orders", ["order_id", parent_column], orders)
+    write_csv(folder, "order_items", ["item_id", "order_id", child_column, *extra], items)
+    return profile(folder).data["totals"]
+
+
+def prices(i, n=None):
+    r = random.Random(i)
+    return [round(r.uniform(3, 90), 2) for _ in range(n or i % 4 + 1)]
+
+
+def quantities(i, share):
+    r = random.Random(1000 + i)
+    return [r.randint(2, 5) if r.random() < share else 1 for _ in range(i % 4 + 1)]
+
+
+@pytest.mark.parametrize("parent, child", [
+    ("total", "amount"), ("total", "line_amount"), ("total", "price"), ("grand_total", "subtotal"), ("invoice_total", "amount"),
+    ("total_price", "price"), ("total_cost", "cost"), ("Total", "Amount"), ("GrandTotal", "SubTotal")])
+def test_common_pairs_are_found_when_the_numbers_agree(folder, parent, child):
+    wrong = {10: 5, 40: -2.5, 71: 20}
+    [r] = loose(folder, parent, child, lambda i: (sum(prices(i)) + wrong.get(i, 0), [[x] for x in prices(i)]))
+    assert r["id"] == f"orders.{parent} = sum(order_items.{child})" and r["origin"] == "auto"
+    assert (r["parents_compared"], r["mismatches"]) == (100, 3)
+    assert {w["key"] for w in r["worst"]} == {"10", "40", "71"}
+
+
+@pytest.mark.parametrize("quantity", ["quantity", "qty", "weight"])
+@pytest.mark.parametrize("share", [0.7, 0.1, 0.03, 0])
+def test_a_unit_price_next_to_a_quantity_is_never_a_finding(folder, share, quantity):
+    """total = sum(price x quantity). When most quantities are 1, the prices alone nearly add up, and still say nothing."""
+    def make(i):
+        lines = list(zip(prices(i), quantities(i, share)))
+        return sum(p * q for p, q in lines), lines
+
+    assert [r for r in loose(folder, "total", "price", make, [quantity]) if r["mismatches"]] == []
+
+
+@pytest.mark.parametrize("case", ["tax", "unrelated", "one line each", "half of them"])
+def test_numbers_that_do_not_clearly_agree_are_not_a_finding(folder, case):
+    def make(i):
+        lines = prices(i, 1 if case == "one line each" else None)
+        total = {"tax": sum(lines) * 1.18, "unrelated": 500 / i, "one line each": sum(lines),
+                 "half of them": sum(lines) + (i % 2) * 4}[case]
+        return total, [[x] for x in lines]
+
+    assert loose(folder, "total", "price", make) == []
+
+
+def test_a_named_pair_needs_no_clear_match(folder):
+    """Asked for, or with a word in common: checked as before, however badly it matches."""
+    [r] = loose(folder, "line_total", "line_total", lambda i: (sum(prices(i)) + i % 3, [[x] for x in prices(i)]))
+    assert r["mismatches"] == 67
+    loose(folder, "total", "price", lambda i: (sum(prices(i)) * 1.18, [[x] for x in prices(i)]))
+    [r] = profile(folder, totals=["orders.total = order_items.price"]).data["totals"]
+    assert r["origin"] == "user" and r["mismatches"] == 100

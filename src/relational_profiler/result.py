@@ -12,12 +12,12 @@ import re
 from pathlib import Path
 
 from . import __version__
-from .checks import CHECK_STATUSES, parse_checks, run_checks
+from .checks import CHECK_STATUSES, names_text, parse_checks, run_checks
 from .datechecks import parse_date_spec, run_date_checks
-from .duplicates import find_duplicates
+from .duplicates import NOT_SEARCHED, find_duplicates
 from .health import NO_ROWS, columns_shown, find_cycles, graph_summary, orphan_rows_query
 from .keys import ACCEPTED_STATUSES, DEFAULT_MIN_SCORE, STATUSES, Link
-from .loader import Database, InputError, qi, ql
+from .loader import Database, InputError, as_text, qi, ql
 from .notebook import Shown, counted
 from .pii import counts as pii_counts
 from .pii import is_secret, values_hidden
@@ -157,7 +157,9 @@ def profile(
     steps = ["read", "columns", "links", "orphans"]
     if not quick:
         steps += ["totals", "dates"] + ["rules"] * auto_rules + ["duplicates"] * auto_duplicates + ["checks"] * bool(own)
-    how = ReadHow(schema, sample, sample_method, full, quick, max_rows, timeout)
+    said = [*where.values(), *names_text(own), *(x for s in specs for x in (s.where or {}).values())]
+    mentioned = {w.strip('"').lower() for x in said for w in [x, *re.findall(r'"[^"]+"|\w+', x)]}
+    how = ReadHow(schema, sample, sample_method, full, quick, max_rows, timeout, mentioned)
     with open_data(path, how, cfg, steps, progress=progress, name=name, min_score=min_score,
                    include_values=include_values, mask_pii=mask_pii) as s:
         db, links, chosen = s.db, s.links, s.chosen
@@ -177,7 +179,7 @@ def profile(
             if auto_duplicates:
                 s.steps.start("duplicates")
                 dup_res = find_duplicates(db, chosen, include_values, db.hidden,
-                                          ignore=cfg.duplicates_ignore if cfg else None, mask_pii=mask_pii)
+                                          ignore=cfg.duplicates_ignore if cfg else None, mask_pii=mask_pii, links=links)
             if own:
                 s.steps.start("checks")
                 own_res = run_checks(db, own, chosen, s.composite, include_values)
@@ -410,8 +412,9 @@ def write_orphan_files(db: Database, links: list[Link], folder) -> list[Path]:
         missing = None if l.composite else getattr(l, "server_missing", None)
         if missing is not None:  # the parent was sampled: only the values the server did not find are orphans
             fill(db.con, "__rp_out", missing)
-            query = (f"SELECT t.* FROM {db.table(l.child_table).sql} t "
-                     f"WHERE CAST(t.{qi(l.child_column)} AS VARCHAR) IN (SELECT v FROM __rp_out)")
+            ct = db.table(l.child_table)
+            value = as_text(ct.column(l.child_column), db.table(l.parent_table).column(l.parent_column))("t.")
+            query = f"SELECT t.* FROM {ct.sql} t WHERE {value} IN (SELECT v FROM __rp_out)"
         db.con.execute(
             f"COPY (SELECT {_blank_secrets(db, l.child_table)} FROM ({query} ORDER BY TRY_CAST(CAST({k} AS VARCHAR) AS DOUBLE) NULLS LAST, "
             f"CAST({k} AS VARCHAR))) TO {ql(str(target))} (FORMAT CSV, HEADER)"
@@ -524,6 +527,8 @@ def _findings(db: Database, tables: list[dict], links: list[Link], cycles, total
             msg = f"{t['name']}: {w}"
             if w.startswith(LINK_TABLE_PREFIX):  # "film_actor looks like a link table ...": information only
                 sev, kind, msg = "note", "link_table", f"{t['name']} {w[0].lower()}{w[1:]}"
+            if w.startswith(NOT_SEARCHED):
+                sev = "note"
             out.append({"severity": sev, "kind": kind, "message": msg, "table": t["name"]})
         if t["rows"] == 0:
             out.append({"severity": "note", "kind": "empty_table", "table": t["name"],

@@ -84,8 +84,9 @@ def test_markdown_last_line_and_stdout(folder, capsys):
 
 
 def test_the_readme_uses_the_links_from_brand():
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    assert README_URL in readme and BADGE_URL in readme
+    root = Path(__file__).resolve().parents[1]
+    assert README_URL in (root / "README.md").read_text(encoding="utf-8")
+    assert BADGE_URL in (root / "docs" / "ci.md").read_text(encoding="utf-8")
 
 
 def test_doc_slugs_in_one_place():

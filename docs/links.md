@@ -31,6 +31,16 @@ key the values fit into, the best fit first. The cost: a real link whose name gi
 at `employees`) is held back too. It shows up there, with `employees.employee_id` listed first, and one line in the
 [links file](links-file.md) fixes it.
 
+## Dates as keys
+
+A date can be a table's key, as in a calendar or a table of daily sales. Only a calendar is linked by itself, when nearly all days
+of a column are found in it. A table is a calendar when its name says so (`calendar`, `dim_date`), or when it holds only facts about
+the day, such as `year`, `month` and `weekday`.
+
+Any other table with one row per day, such as `daily_sales`, is listed as "possible" at most, also when the names match: it is often
+filled later, so a missing day there is no broken data. If it is a link for you, accept it in the [links file](links-file.md).
+Links that the database declares are always checked. Birth dates and times of day are not linked.
+
 ## Keys of more than one column
 
 A declared key of several columns (`PRIMARY KEY (order_id, line_no)`) is checked: unique and never empty as a combination; if

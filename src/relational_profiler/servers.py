@@ -97,7 +97,16 @@ def castable(values: list[str], col_type: str) -> list:
         return [int(v) for v in values if re.fullmatch(r"[+-]?[0-9]{1,18}", v.strip())]
     if t.startswith("uuid"):
         return [v for v in values if re.fullmatch(r"[0-9a-fA-F-]{32,36}", v.strip())]
+    if t == "date":
+        return [v for v in values if _is_date(v)]
     return list(values)
+
+
+def _is_date(v: str) -> bool:
+    try:
+        return bool(_dt.date.fromisoformat(v.strip()[:10]))
+    except ValueError:
+        return False
 
 
 def matched(tuples: list[tuple], hits: list[tuple], loose: list[bool]) -> set[tuple]:
@@ -231,7 +240,7 @@ class Postgres(Server):
         kw = dict(host=u.host, port=u.port or 5432, user=u.user, password=u.password, dbname=u.database,
                   connect_timeout=15, application_name="relational-profiler",
                   options=f"-c default_transaction_read_only=on -c statement_timeout={ms} "
-                          f"-c lock_timeout={min(ms, 10000)} -c idle_in_transaction_session_timeout={ms * 2}")
+                          f"-c lock_timeout={min(ms, 10000)} -c TimeZone=UTC -c idle_in_transaction_session_timeout={ms * 2}")
         if "sslmode" in u.options:
             kw["sslmode"] = u.options["sslmode"]
         psycopg = driver("psycopg", "PostgreSQL", "postgres")

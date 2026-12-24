@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from .keys import Link
-from .loader import Database, comparable, qi
-from .sqltext import sql_as_text, sql_name, sql_table
+from .loader import Database, as_text, comparable, qi
+from .sqltext import sql_filled, sql_join, sql_name, sql_table
 from .util import json_value, n_of, rnd
 
 ORPHAN_SAMPLES = 5
@@ -13,17 +13,18 @@ NO_ROWS = "no rows"  # orphans.not_checked_reason: the child table is empty, so 
 MAX_CYCLES = 50
 MAX_CYCLE_LENGTH = 8
 
-def orphan_sql(link: Link, child_key: str | None, same_kind: bool = True) -> str:
-    """Plain SQL that lists the child rows whose value is not in the parent key."""
-    c, p = sql_name(link.child_column), sql_name(link.parent_column)
-    left, right = f"p.{p}", f"c.{c}"
-    if not same_kind:  # whole numbers on one side, text on the other: compare as text
-        left, right = sql_as_text(left), sql_as_text(right)
+
+def orphan_sql(db: Database, link: Link, child_key: str | None) -> str | None:
+    """Plain SQL that lists the child rows whose value is not in the parent key; None when the database cannot compare the two."""
+    c = db.table(link.child_table).column(link.child_column)
+    same = sql_join(c, db.table(link.parent_table).column(link.parent_column))
+    if same is None:
+        return None
     lines = [
         "SELECT c.*",
         f"FROM {sql_table(link.child_table)} c",
-        f"WHERE c.{c} IS NOT NULL",
-        f"  AND NOT EXISTS (SELECT 1 FROM {sql_table(link.parent_table)} p WHERE {left} = {right})",
+        f"WHERE {sql_filled(c, 'c.')}",
+        f"  AND NOT EXISTS (SELECT 1 FROM {sql_table(link.parent_table)} p WHERE {same})",
         f"ORDER BY c.{sql_name(child_key or link.child_column)};",
     ]
     return "\n".join(lines)
@@ -57,8 +58,15 @@ def orphan_rows_query(db: Database, link: Link) -> str:
     """DuckDB query over the loaded tables: the full child rows that have no parent."""
     ct, pt = db.table(link.child_table), db.table(link.parent_table)
     c, p, key = qi(link.child_column), qi(link.parent_column), pt.column(link.parent_column)
-    return (f"SELECT t.* FROM {ct.sql} t WHERE t.{c} IS NOT NULL AND {comparable(f'CAST(t.{c} AS VARCHAR)', key)} NOT IN "
-            f"(SELECT {comparable(f'CAST({p} AS VARCHAR)', key)} FROM {pt.sql} WHERE {p} IS NOT NULL)")
+    cv, pv = _values(ct, pt, link)
+    return (f"SELECT t.* FROM {ct.sql} t WHERE t.{c} IS NOT NULL AND {comparable(cv, key)} NOT IN "
+            f"(SELECT {comparable(pv, key)} FROM {pt.sql} WHERE {p} IS NOT NULL)")
+
+
+def _values(ct, pt, link: Link) -> tuple[str, str]:
+    """Both sides of a link as text that can be compared; the child has the alias t."""
+    c, p = ct.column(link.child_column), pt.column(link.parent_column)
+    return as_text(c, p)("t."), as_text(p, c)("")
 
 
 def _check(db: Database, link: Link, include_values: bool, child_key: str | None = None) -> dict:
@@ -67,7 +75,7 @@ def _check(db: Database, link: Link, include_values: bool, child_key: str | None
     if pt.sampled is not None and db.remote is not None:
         return _check_on_server(db, link, include_values, child_key)
     c, p = qi(link.child_column), qi(link.parent_column)
-    cv, pv = f"CAST(t.{c} AS VARCHAR)", f"CAST({p} AS VARCHAR)"
+    cv, pv = _values(ct, pt, link)
     key = pt.column(link.parent_column)
     same = f"{comparable(cv, key)} = pk.v"
     pk = f"(SELECT DISTINCT {comparable(pv, key)} AS v FROM {pt.sql} WHERE {p} IS NOT NULL)"
@@ -137,8 +145,7 @@ def _check(db: Database, link: Link, include_values: bool, child_key: str | None
             "fixed_by_leading_zeros": fix_zero,
             "child_key": child_key,
             "rows_by_key": by_key,
-            "sql": orphan_sql(link, child_key, ct.column(link.child_column).kind == pt.column(link.parent_column).kind)
-            if orphans else None,
+            "sql": orphan_sql(db, link, child_key) if orphans else None,
         },
         "cardinality": ("1:1" if (mx or 0) <= 1 else "1:N") if parents_with_children else None,
         "optional": nulls > 0,
@@ -156,28 +163,26 @@ def _check(db: Database, link: Link, include_values: bool, child_key: str | None
         # A parent read as a sample: a value missing from it may just be outside the sample. Not counted.
         o = h["orphans"]
         o.update(rows=None, share=None, distinct_values=0, samples=[], fixed_by_trim_and_case=0,
-                 fixed_by_leading_zeros=0, rows_by_key=[], sql=orphan_sql(link, child_key,
-                 ct.column(link.child_column).kind == pt.column(link.parent_column).kind))
+                 fixed_by_leading_zeros=0, rows_by_key=[], sql=orphan_sql(db, link, child_key))
         o["checked"] = False
         o["not_checked_reason"] = (f"{pt.name} was read as a sample ({n_of(pt.sampled['rows_read'], 'row')}), so a value "
                                    f"missing from it may be outside the sample; read it with --full to count orphans")
     return h
 
 
-def child_values(db: Database, table: str, column: str) -> list[str]:
-    """The distinct non-empty values of a loaded column, as text."""
+def child_values(db: Database, table: str, column: str, key) -> list[str]:
+    """The distinct non-empty values of a loaded column, as the text to look for in this key column."""
     t = db.table(table)
-    c = qi(column)
     return [r[0] for r in db.con.execute(
-        f"SELECT DISTINCT CAST({c} AS VARCHAR) FROM {t.sql} WHERE {c} IS NOT NULL").fetchall()]
+        f"SELECT DISTINCT {as_text(t.column(column), key)('')} FROM {t.sql} WHERE {qi(column)} IS NOT NULL").fetchall()]
 
 
-def _not_checked(h: dict, reason: str, link: Link, child_key, same_kind: bool, suggestion: str | None = None) -> dict:
+def _not_checked(h: dict, reason: str, sql: str | None, suggestion: str | None = None) -> dict:
     """Orphans could not be counted: rows is None ("not checked", never 0), with the reason and, when an index
     would make the check possible, the CREATE INDEX statement to suggest (never run)."""
     o = h["orphans"]
     o.update(rows=None, share=None, distinct_values=0, samples=[], fixed_by_trim_and_case=0, fixed_by_leading_zeros=0,
-             rows_by_key=[], sql=orphan_sql(link, child_key, same_kind), checked=False, not_checked_reason=reason,
+             rows_by_key=[], sql=sql, checked=False, not_checked_reason=reason,
              suggested_index=suggestion)
     return h
 
@@ -192,8 +197,7 @@ def _check_on_server(db: Database, link: Link, include_values: bool, child_key: 
 
     con = db.con
     ct, pt = db.table(link.child_table), db.table(link.parent_table)
-    c, cv = qi(link.child_column), f"CAST(t.{qi(link.child_column)} AS VARCHAR)"
-    same_kind = ct.column(link.child_column).kind == pt.column(link.parent_column).kind
+    c, cv = qi(link.child_column), _values(ct, pt, link)[0]
     if child_key is not None:
         try:
             ct.column(child_key)
@@ -217,17 +221,16 @@ def _check_on_server(db: Database, link: Link, include_values: bool, child_key: 
         "self_pointing_rows": None,
         "sampled": {"child": ct.sampled is not None, "parent": True},
     }
-    remote = db.remote
+    remote, sql = db.remote, orphan_sql(db, link, child_key)
     if not remote.has_index(pt.name, link.parent_column):
         return _not_checked(h, f"{pt.name} was read as a sample and {pt.name}.{link.parent_column} has no index, so "
                                f"looking the values up would scan the whole table on the server; use --full to count "
-                               f"orphans", link, child_key, same_kind,
-                            remote.index_suggestion(pt.name, [link.parent_column]))
-    values = child_values(db, ct.name, link.child_column)
+                               f"orphans", sql, remote.index_suggestion(pt.name, [link.parent_column]))
+    values = child_values(db, ct.name, link.child_column, pt.column(link.parent_column))
     try:
         found = remote.lookup(pt.name, link.parent_column, values)
     except LookupFailed as exc:
-        return _not_checked(h, f"the lookup {remote.where} failed: {exc}", link, child_key, same_kind)
+        return _not_checked(h, f"the lookup {remote.where} failed: {exc}", sql)
     missing = [v for v in values if v not in found]
     link.server_missing = missing  # for --orphans-out; not part of the report
     fill(con, "__rp_found", found)
@@ -237,7 +240,7 @@ def _check_on_server(db: Database, link: Link, include_values: bool, child_key: 
         orphans, orphan_distinct = con.execute(f"SELECT count(*), count(DISTINCT __v) FROM ({bad})").fetchone()
         o = h["orphans"]
         o.update(rows=orphans, share=rnd(orphans / nn) if nn else None, distinct_values=orphan_distinct,
-                 sql=orphan_sql(link, child_key, same_kind) if orphans else None)
+                 sql=sql if orphans else None)
         if ct.sampled is not None and ct.estimated_rows and nn:
             o["estimated_rows"] = int(round(orphans / nn * ct.estimated_rows))
         if orphans:

@@ -8,6 +8,17 @@ addresses and dates of birth. The report lists them, with a confidence:
 - **medium**: one of the two is weaker;
 - **low**: only the name says so.
 
+Without a name such as `phone` or `mobile`, numbers count as phone numbers only when they are written like them: with a leading
+`+`, an area code in brackets, or a layout that only phone numbers have. A column such as `doctor_name` or `patient_name` is
+recognised in any table when its values look like people's names; for words that only name people, such as `patient` or `student`,
+also in lower case.
+
+Short and numbered names count as well: `phoneno`, `whatsapp`, `phone1`, `email2`, `first_name_2`. In columns such as
+`contact_no`, which can hold other numbers too, the values must look like phone numbers.
+
+A column named like a date of birth (`birth_date`, `dob`) is recognised when its values are written like dates in any form:
+`03/04/1980`, `12-Mar-1980`, `19800312` or `0000-00-00`, also next to words such as "not known". A column that holds only the year is not.
+
 Emails that all use reserved example domains (`example.com`, `.test`, ...) are marked as test data.
 
 ## Shown by default, hidden with `--mask-pii`

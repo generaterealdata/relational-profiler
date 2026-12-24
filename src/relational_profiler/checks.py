@@ -34,8 +34,9 @@ from dataclasses import dataclass, field
 
 import duckdb
 
-from .loader import Column, Database, InputError, Table, short_error, qi, ql, stop_if_full
-from .sqltext import (sql_as_date, sql_as_text, sql_length, sql_literal, sql_name, sql_no_match, sql_table)
+from .loader import Column, Database, InputError, Table, as_written, short_error, qi, ql, stop_if_full
+from .sqltext import (sql_as_text, sql_dates, sql_filled, sql_length, sql_literal, sql_name, sql_no_match, sql_table,
+                      sql_when)
 from .util import json_value, n_of, percent, rnd
 
 OWN_KEYS = {"never_empty": set(), "unique": set(), "one_of": {"values"}, "between": {"min", "max"},
@@ -187,7 +188,7 @@ def test_condition(db: Database, t: Table, sql: str, what: str) -> None:
     """An InputError when sql is not a condition on this table. A value that cannot be converted is not quoted in the
     message: it may be personal data."""
     try:
-        db.con.execute(f"SELECT count(*) FILTER (WHERE ({sql}\n)) FROM {t.sql}").fetchall()
+        db.con.execute(f"SELECT count(*) FILTER (WHERE ({as_written(t, sql)}\n)) FROM {t.sql}").fetchall()
     except duckdb.Error as exc:
         stop_if_full(exc, "checking a condition")
         if isinstance(exc, (duckdb.ConversionException, duckdb.InvalidInputException, duckdb.OutOfRangeException)):
@@ -252,7 +253,7 @@ class Checker:
 
     # -------------------------------------------------------------- about the table as a whole
     def _table_check(self, s: CheckSpec, t: Table, cols: list[Column]) -> dict:
-        filt = f" WHERE ({s.where}\n)" if s.where else ""
+        filt = f" WHERE ({as_written(t, s.where)}\n)" if s.where else ""
         shown = f"\nWHERE {s.where}" if s.where else ""
         if s.kind == "row_count":
             lo, hi = s.args.get("min"), s.args.get("max")
@@ -274,7 +275,8 @@ class Checker:
         rule = f"the newest {t.name}.{c.name} is at most {days:g} day{'' if days == 1 else 's'} old"
         if c.kind not in ("date", "timestamp", "empty"):
             raise InputError(f"{s.place}: {t.name}.{c.name} does not hold dates (it is {c.type})")
-        sql = f"SELECT MAX({sql_name(c.name)}) FROM {sql_table(t.name)}{shown};"
+        newest = sql_when(c) if c.text_date else sql_name(c.name)
+        sql = f"SELECT MAX({newest}) FROM {sql_table(t.name)}{shown};" if newest else None
         rows, top = self.db.con.execute(f"SELECT count(*), CAST(max({qi(c.name)}) AS DATE) FROM {t.sql}{filt}").fetchall()[0]
         if top is None and not t.sampled:  # nothing arrived at all: the check exists to notice exactly that
             return self._result(s, t, cols, rule, status="broken", rows_checked=rows, sql=sql,
@@ -292,7 +294,7 @@ class Checker:
     # -------------------------------------------------------------- row by row
     def _row_check(self, s: CheckSpec, t: Table, cols: list[Column]) -> dict:
         rule, usable, bad, text_usable, text_bad = getattr(self, f"_{s.kind}")(s, t, cols)
-        filt = f"({s.where}\n)" if s.where else "TRUE"
+        filt = f"({as_written(t, s.where)}\n)" if s.where else "TRUE"
         checked, broken = self.db.con.execute(
             f"SELECT count(*) FILTER (WHERE {usable}), count(*) FILTER (WHERE {usable} AND {bad}) "
             f"FROM (SELECT * FROM {t.sql} WHERE {filt}) t").fetchall()[0]
@@ -356,13 +358,14 @@ class Checker:
         c = cols[0]
         q, n = qi(c.name), sql_name(c.name)
         blank = f" OR trim({q}) = ''" if c.is_text else ""
-        text = f"({n} IS NULL OR TRIM({n}) = '')" if c.is_text and c.kind == "text" else f"{n} IS NULL"
+        text = f"({n} IS NULL OR TRIM({n}) = '')" if c.is_text and c.kind == "text" else \
+            f"NOT {sql_filled(c)}" if c.text_date and c.text_date.empties else f"{n} IS NULL"
         return f"{t.name}.{c.name} is never empty", "TRUE", f"({q} IS NULL{blank})", "", text
 
     def _unique(self, s, t, cols):
         ks = ", ".join(qi(c.name) for c in cols)
         filled = " AND ".join(f"{qi(c.name)} IS NOT NULL" for c in cols)
-        filt = f"({s.where}\n) AND " if s.where else ""
+        filt = f"({as_written(t, s.where)}\n) AND " if s.where else ""
         bad = f"({ks}) IN (SELECT ({ks}) FROM {t.sql} WHERE {filt}{filled} GROUP BY {ks} HAVING count(*) > 1)"
         names = [sql_name(c.name) for c in cols]
         if len(cols) == 1:
@@ -372,7 +375,7 @@ class Checker:
             same = " AND ".join([f"x.{n} = {sql_table(t.name)}.{n}" for n in names] + ([f"({s.where})"] if s.where else []))
             text = f"(SELECT COUNT(*) FROM {sql_table(t.name)} x WHERE {same}) > 1"
         what = f"{t.name}.{cols[0].name}" if len(cols) == 1 else f"{t.name}.({', '.join(c.name for c in cols)})"
-        return f"{what} is unique", filled, bad, " AND ".join(f"{n} IS NOT NULL" for n in names), text
+        return f"{what} is unique", filled, bad, " AND ".join(sql_filled(c) for c in cols), text
 
     def _one_of(self, s, t, cols):
         c, values = cols[0], s.args["values"]
@@ -386,21 +389,22 @@ class Checker:
             words = [str(v).lower() if isinstance(v, bool) else str(v) for v in values]
             if c.kind != "boolean" and any(isinstance(v, bool) for v in values):
                 raise InputError(f"{s.place}: YAML reads a bare yes, no, on or off as true or false: put it in quotes")
-            bad = f"CAST({q} AS VARCHAR) NOT IN ({', '.join(ql(w) for w in words)})"
+            bad = f"{_as_text(c)} NOT IN ({', '.join(ql(w) for w in words)})"
             text = f"{n} NOT IN ({', '.join(sql_literal(v if isinstance(v, bool) else str(v)) for v in values)})"
         listed = ", ".join(str(v) for v in values[:VALUES_IN_TEXT]) + (", ..." if len(values) > VALUES_IN_TEXT else "")
         if (t.name, c.name) in self.db.personal:  # the values allowed are personal data themselves
             listed = n_of(len(values), "value")
         if (t.name, c.name) in self.db.hidden:
             text = None
-        return f"{t.name}.{c.name} is one of: {listed}", f"{q} IS NOT NULL", bad, f"{n} IS NOT NULL", text
+        return f"{t.name}.{c.name} is one of: {listed}", f"{q} IS NOT NULL", bad, sql_filled(c), text
 
     def _between(self, s, t, cols):
         c = cols[0]
         q, n = qi(c.name), sql_name(c.name)
         lo, hi = (self._bound(s, t, c, s.args.get(k)) for k in ("min", "max"))
         if c.kind in ("date", "timestamp"):
-            col, text = f"CAST({q} AS DATE)", sql_as_date(n) if c.kind == "timestamp" else n
+            col = f"CAST({q} AS DATE)"
+            text = sql_when(c, as_date=True) if c.text_date or c.kind == "timestamp" else n
         else:
             col, text = (f"TRY_CAST({q} AS DOUBLE)" if c.is_text else q), n
         bad, tbad = [], []
@@ -409,7 +413,7 @@ class Checker:
                 bad.append(f"{col} {op} {f'DATE {ql(v.isoformat())}' if isinstance(v, _dt.date) else repr(v)}")
                 tbad.append(f"{text} {op} {sql_literal(v)}")
         return (f"{t.name}.{c.name} is {_range(s.args.get('min'), s.args.get('max'))}", f"{col} IS NOT NULL",
-                f"({' OR '.join(bad)})", f"{n} IS NOT NULL", f"({' OR '.join(tbad)})")
+                f"({' OR '.join(bad)})", sql_filled(c), f"({' OR '.join(tbad)})" if text else None)
 
     def _bound(self, s, t, c: Column, v):
         """A min or max as the column's kind of value: a number, or a day ("today" is one)."""
@@ -438,16 +442,16 @@ class Checker:
         c, pat = cols[0], s.args["pattern"]
         q, n = qi(c.name), sql_name(c.name)
         return (f"{t.name}.{c.name} matches {pat}", f"{q} IS NOT NULL",
-                f"NOT regexp_full_match(CAST({q} AS VARCHAR), {ql(pat)})", f"{n} IS NOT NULL",
-                sql_no_match(n if c.kind == "text" else sql_as_text(n), pat))
+                f"NOT regexp_full_match({_as_text(c)}, {ql(pat)})", sql_filled(c),
+                sql_no_match(n if c.kind == "text" or c.text_date else sql_as_text(n), pat))
 
     def _length(self, s, t, cols):
         c, lo, hi = cols[0], s.args.get("min"), s.args.get("max")
         q, n = qi(c.name), sql_name(c.name)
-        size, tsize = f"length(CAST({q} AS VARCHAR))", sql_length(n if c.is_text else sql_as_text(n))
+        size, tsize = f"length({_as_text(c)})", sql_length(n if c.is_text or c.text_date else sql_as_text(n))
         bad = [x for x in (("<", lo), (">", hi)) if x[1] is not None]
         return (f"{t.name}.{c.name} has {_range(lo, hi, 'character')}", f"{q} IS NOT NULL",
-                "(" + " OR ".join(f"{size} {op} {v}" for op, v in bad) + ")", f"{n} IS NOT NULL",
+                "(" + " OR ".join(f"{size} {op} {v}" for op, v in bad) + ")", sql_filled(c),
                 "(" + " OR ".join(f"{tsize} {op} {v}" for op, v in bad) + ")")
 
     def _compare(self, s, t, cols):
@@ -464,13 +468,27 @@ class Checker:
         days = kinds == {"dates"} and {a.kind, b.kind} != {"timestamp"}
         side = [(f"CAST({qi(c.name)} AS DATE)" if days else f"TRY_CAST({qi(c.name)} AS DOUBLE)"
                  if kinds == {"numbers"} else qi(c.name)) for c in cols]
-        text = [sql_as_date(sql_name(c.name)) if days and c.kind == "timestamp" else sql_name(c.name) for c in cols]
+        if any(c.text_date for c in cols) or {a.kind, b.kind} == {"timestamp"}:
+            text = sql_dates(a, b)
+        else:
+            text = [sql_when(c, as_date=True) if days and c.kind == "timestamp" else sql_name(c.name) for c in cols]
         return (f"{t.name}.{a.name} {op} {t.name}.{b.name}", f"{side[0]} IS NOT NULL AND {side[1]} IS NOT NULL",
-                f"NOT ({side[0]} {op} {side[1]})", "", f"NOT ({text[0]} {op} {text[1]})")
+                f"NOT ({side[0]} {op} {side[1]})", "", text and f"NOT ({text[0]} {op} {text[1]})")
 
     def _condition(self, s, t, cols):
         sql = " ".join(s.args["sql"].split())
-        return f"{t.name}: {sql}", "TRUE", f"coalesce(NOT ({s.args['sql']}\n), FALSE)", "", f"NOT ({sql})"
+        return f"{t.name}: {sql}", "TRUE", f"coalesce(NOT ({as_written(t, s.args['sql'])}\n), FALSE)", "", f"NOT ({sql})"
+
+
+def _as_text(c: Column) -> str:
+    """The value as text; for dates that the source stores as text, the text as it is there."""
+    return c.text_date and c.text_date.text_again(qi(c.name)) or f"CAST({qi(c.name)} AS VARCHAR)"
+
+
+def names_text(specs: list[CheckSpec]) -> list[str]:
+    """What these checks say about values as text: their conditions, and the columns whose text they look at."""
+    out = [x for s in specs for x in (s.where, s.args.get("sql")) if x]
+    return out + [c for s in specs if s.kind in ("one_of", "matches", "length") for c in s.columns]
 
 
 def _range(lo, hi, noun: str | None = None) -> str:

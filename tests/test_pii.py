@@ -1,6 +1,8 @@
 """Personal data: shown by default, with a notice; left out of every output with mask_pii. Passwords and keys: never shown."""
 
 import csv
+import datetime as dt
+import sqlite3
 
 import jsonschema
 import pytest
@@ -61,6 +63,116 @@ def test_kinds_and_confidence(folder):
     assert p.data["summary"]["personal_data_columns"] == 10 and p.data["summary"]["personal_data_real"] == 9
     kinds = {(x["table"], x["kind"]) for x in p.data["findings"] if x["kind"].startswith("pii")}
     assert ("users", "pii") in kinds and ("users", "pii_possible") in kinds
+
+
+def digits(n, length=4):
+    return f"{n:0{length}d}"
+
+
+NOT_PHONES = {  # name -> one value for each row
+    "order_number": lambda i: f"2025-{48213 + i * 7}",
+    "isbn": lambda i: f"978-3-161-{14841 + i}-{i % 10}",
+    "zip4": lambda i: f"{12345 + i * 31}-{6789 - i * 13}",
+    "part_no": lambda i: f"{123 + i}-{4567 + i * 17}",
+    "period": lambda i: f"{1990 + i % 30}-{1995 + i % 30}",
+    "time_slot": lambda i: f"{8 + i % 9:02d}.00-{10 + i % 9:02d}.30",
+    "invoice": lambda i: f"2025 {123456 + i}",
+    "clock": lambda i: f"{i % 24:02d}:{i % 60:02d}:00",  # not an IP address either
+    "network_card": lambda i: f"00:1b:44:11:3a:{i:02x}",
+    "ledger_code": lambda i: f"0012-{100000 + i * 3}",  # a leading 0, but one fixed layout
+    "account_ref": lambda i: f"{10 + i}-{1000 + i}-{100000 + i * 3}",
+    "version": lambda i: f"{i % 4}.{i % 10}.{i}",
+}
+
+
+def phone_table(folder, columns, n=60):
+    write_csv(folder, "things", ["thing_id", *columns], [[str(i), *(f(i) for f in columns.values())] for i in range(1, n + 1)])
+
+
+def test_numbers_and_codes_are_not_phones(folder):
+    phone_table(folder, NOT_PHONES)
+    assert flags(profile(folder)) == {}
+
+
+def test_text_dates_are_not_phones(tmp_path):
+    """Dates that stay text: next to values that are not dates, or because a declared link compares the text."""
+    con = sqlite3.connect(tmp_path / "t.sqlite")
+    con.executescript("CREATE TABLE days (day TEXT PRIMARY KEY, german TEXT, seen TEXT);"
+                      "CREATE TABLE sales (sale_id INTEGER PRIMARY KEY, german TEXT REFERENCES days(german));")
+    for i in range(1, 29):
+        con.execute("INSERT INTO days VALUES (?, ?, ?)", (f"2025-03-{i:02d}", f"{i:02d}.03.2025", "soon" if i == 5 else f"{i:02d}.03.2025"))
+    con.execute("INSERT INTO days VALUES ('closed', NULL, NULL)")
+    con.commit()
+    con.close()
+    p = profile(tmp_path / "t.sqlite")
+    types = {(t["name"], c["name"]): c["type"] for t in p.data["tables"] for c in t["columns"]}
+    assert types[("days", "day")] == types[("days", "seen")] == types[("days", "german")] == "text", types
+    assert flags(p) == {}
+
+
+def test_phones_without_a_phone_name(folder):
+    """A plus sign, an area code in brackets, or a layout only phone numbers have."""
+    phone_table(folder, {
+        "reach_1": lambda i: f"+44 20 7946 {digits(i)}",
+        "reach_2": lambda i: f"(212) 555-{digits(i)}",
+        "reach_3": lambda i: f"212-555-{digits(i)}",
+        "reach_4": lambda i: f"020 7946 {digits(i)}" if i % 2 else f"0161 496 {digits(i)}",
+        "reach_5": lambda i: f"01 23 45 67 {i:02d}"})
+    assert {c: (v["kind"], v["confidence"]) for (_, c), v in flags(profile(folder)).items()} == \
+        {f"reach_{n}": ("phone", "medium") for n in range(1, 6)}
+
+
+def test_columns_named_phone_work_as_before(folder):
+    """The name says it, so any way of writing the number will do."""
+    local = {"phone": lambda i: f"555-{1000 + i}", "mobile": lambda i: f"212-55{i:02d}", "tel": lambda i: f"{40000 + i} {200 + i}",
+             "fax_number": lambda i: f"030.{100000 + i}", "home_phone": lambda i: f"2025-{48213 + i}"}
+    phone_table(folder, local)
+    assert {c: (v["kind"], v["confidence"]) for (_, c), v in flags(profile(folder)).items()} == {c: ("phone", "high") for c in local}
+
+
+def test_false_phones_are_not_masked(folder):
+    phone_table(folder, {**NOT_PHONES, "mobile": lambda i: f"+44 20 7946 {digits(i)}"})
+    p = profile(folder, mask_pii=True)
+    cols = {c["name"]: c for c in p.data["tables"][0]["columns"]}
+    assert [n for n, c in cols.items() if c["values_hidden"]] == ["mobile"]
+    assert "2025-48220" in p.to_json() and "+44 20 7946" not in p.to_json()
+
+
+# ---------------------------------------------------------------- people's names
+
+def full(i):
+    return f"{FIRST[i % 10]} {LAST[(i * 3) % 10]}"
+
+
+@pytest.mark.parametrize("word", ["doctor", "patient", "student", "teacher", "author", "driver", "member", "guest", "customer",
+                                  "employee", "physician", "nurse", "instructor", "manager", "agent", "tenant", "player",
+                                  "participant", "recipient", "sender"])
+def test_person_word_name_in_any_table(folder, word):
+    write_csv(folder, "records", ["record_id", f"{word}_name", f"{word.title()}Name"],
+              [[str(i), full(i), ("Dr. " if i % 3 else "") + full(i + 1)] for i in range(1, 41)])
+    f = flags(profile(folder))
+    assert {c: v["kind"] for (_, c), v in f.items()} == {f"{word}_name": "person_name", f"{word.title()}Name": "person_name"}
+    assert all(v["confidence"] in ("high", "medium") for v in f.values())
+
+
+def test_names_of_things_are_not_people(folder):
+    """Two capitalised words are not enough: the column must be about a person."""
+    kinds = {"product_name": lambda i: f"Garden {LAST[i % 10]}", "supplier_name": full, "company_name": full, "city_name": full,
+             "team_name": full, "file_name": full, "project_name": full, "brand_name": full,
+             "tenant_name": lambda i: f"{LAST[i % 10]} {['Ltd', 'Group', 'Foods'][i % 3]}",  # a person word, but companies
+             "agent_name": lambda i: f"{['north', 'south'][i % 2]}-bot-{i}"}
+    write_csv(folder, "records", ["record_id", *kinds], [[str(i), *(f(i) for f in kinds.values())] for i in range(1, 41)])
+    assert flags(profile(folder)) == {}
+
+
+def test_names_of_people_are_masked_everywhere(folder, tmp_path, capsys):
+    write_csv(folder, "doctors", ["doctor_id", "doctor_name"], [[str(i), f"Dr. {full(i)}"] for i in range(1, 21)])
+    write_csv(folder, "appointments", ["appointment_id", "doctor_id", "patient_name", "room"],
+              [[str(i), str(i % 20 + 1), full(i * 7), f"Room {i % 5}"] for i in range(1, 101)])
+    assert set(flags(profile(folder))) == {("doctors", "doctor_name"), ("appointments", "patient_name")}
+    for name, text in everything(folder, tmp_path, capsys, "--mask-pii", mask_pii=True).items():
+        for person in (*FIRST, *LAST):
+            assert person not in text, (name, person)
 
 
 PERSONAL = ["Alice", "Moreau", "@mailbox.org", "+44 20 7946", "101-11-1001", "4111111111111111", "10.0.1.2", "Baker Street",
@@ -144,6 +256,101 @@ def test_nothing_that_is_found_depends_on_masking(folder):
     assert same == {k: v for k, v in b["summary"].items() if k != "personal_data_shown"}
     for t, u in zip(a["tables"], b["tables"]):
         assert (t["primary_key"], t["key_candidates"], t["warnings"]) == (u["primary_key"], u["key_candidates"], u["warnings"])
+
+
+# ---------------------------------------------------------------- dates of birth, phone numbers and names, however written
+
+def born(i):
+    return dt.date(1950 + i * 7 % 50, i % 12 + 1, i % 28 + 1)
+
+
+BIRTHS = {  # column -> how the date of row i is written there
+    "birth_date": lambda i: "not known" if i == 7 else born(i).isoformat(),
+    "date_of_birth": lambda i: "0000-00-00" if i == 7 else born(i).isoformat(),
+    "patient_dob": lambda i: f"{i % 12 + 1:02d}/{i % 11 + 1:02d}/{1950 + i % 50}",  # nobody can say which is the month
+    "birthdate": lambda i: born(i).strftime("%d.%m.%Y" if i % 2 else "%Y-%m-%d"),
+    "dob": lambda i: born(i).strftime("%d-%b-%Y"),
+    "dob_2": lambda i: born(i).strftime("%B %d, %Y"),
+    "birthday": lambda i: born(i).strftime("%Y%m%d"),  # a whole number in CSV files
+    "spouse_dob": lambda i: born(i).strftime("%d/%m/%y"),
+}
+
+
+def test_birth_dates_in_any_form_are_masked_everywhere(folder, tmp_path, capsys):
+    write_csv(folder, "patients", ["patient_id", *BIRTHS], [[str(i), *(f(i) for f in BIRTHS.values())] for i in range(1, 61)])
+    found = {c: f["kind"] for (_, c), f in flags(profile(folder)).items()}
+    assert found == dict.fromkeys(BIRTHS, "date_of_birth")
+    values = {f(i) for f in BIRTHS.values() for i in range(1, 61)} - {"not known", "0000-00-00"}
+    values |= {f"{int(v):,}" for v in values if v.isdigit()}
+    shown = everything(folder, tmp_path, capsys)
+    assert any(v in shown["html"] for v in values)
+    for name, text in everything(folder, tmp_path, capsys, "--mask-pii", mask_pii=True).items():
+        assert not [v for v in values if v in text], name
+
+
+def typed(tmp_path, columns, n=60):
+    """The same rows in SQLite, where a column has a type: whole numbers stay whole numbers and text stays text."""
+    con = sqlite3.connect(tmp_path / "typed.sqlite")
+    con.execute(f"CREATE TABLE things (thing_id INTEGER PRIMARY KEY, {', '.join(columns)})")
+    con.executemany(f"INSERT INTO things VALUES (?{', ?' * len(columns)})", [[i, *(f(i) for f in columns.values())] for i in range(1, n + 1)])
+    con.commit()
+    con.close()
+    return tmp_path / "typed.sqlite"
+
+
+def test_birth_dates_stored_as_numbers_or_mostly_missing(tmp_path):
+    p = profile(typed(tmp_path, {"birth_date INTEGER": lambda i: int(born(i).strftime("%Y%m%d")),
+                                 "dob REAL": lambda i: None if i % 5 == 0 else float(born(i).strftime("%Y%m%d")),
+                                 "date_of_birth TEXT": lambda i: born(i).isoformat() if i % 4 == 0 else "unknown",
+                                 "birth_year INTEGER": lambda i: 1950 + i % 50, "birth_place TEXT": lambda i: LAST[i % 10],
+                                 "born TEXT": lambda i: str(1950 + i % 50)}), mask_pii=True)
+    assert {c: (f["kind"], f["confidence"]) for (_, c), f in flags(p).items()} == {
+        "birth_date": ("date_of_birth", "high"), "dob": ("date_of_birth", "high"), "date_of_birth": ("date_of_birth", "medium")}
+    c = next(c for c in p.data["tables"][0]["columns"] if c["name"] == "birth_date")
+    assert (c["min"], c["max"], c["mean"], c["histogram"], c["top_values"]) == (None, None, None, None, [])
+
+
+PHONES = {"phone1": lambda i: f"98765 4{i:04d}", "phone2": lambda i: f"0412 345 {i:03d}", "mobile1": lambda i: f"0412 345 {i:03d}",
+          "telephone2": lambda i: f"98765 4{i:04d}", "phoneno": lambda i: f"98765 4{i:04d}", "contact_number": lambda i: f"0412 345 {i:03d}",
+          "contact_no": lambda i: f"98765 4{i:04d}", "whatsapp": lambda i: f"98765 4{i:04d}", "home_phone_2": lambda i: f"0412 345 {i:03d}"}
+
+
+def test_short_and_numbered_phone_names(folder):
+    phone_table(folder, PHONES)
+    assert {c: (f["kind"], f["confidence"]) for (_, c), f in flags(profile(folder)).items()} == dict.fromkeys(PHONES, ("phone", "high"))
+
+
+@pytest.mark.parametrize("kind", ["TEXT", "INTEGER", "REAL"])
+def test_plain_digits_in_phone_columns(tmp_path, folder, kind):
+    plain = {c: lambda i: 9876500000 + i * 7919 for c in PHONES}
+    phone_table(folder, plain)
+    p = profile(typed(tmp_path, {f"{c} {kind}": f for c, f in plain.items()}), mask_pii=True)
+    assert set(flags(p)) == {("things", c) for c in PHONES} == set(flags(profile(folder)))
+    assert "98765" not in p.to_json() + p.html()
+
+
+def test_numbers_under_a_phone_like_name(folder):
+    """The values must still look like phone numbers."""
+    phone_table(folder, {"contact_no": lambda i: 10000000 + i, "contact_number": lambda i: f"2025-{48213 + i}", "ph": lambda i: 6.5 + i / 50,
+                         "contact_count": lambda i: i, "mobile_users": lambda i: 10000000 + i * 997, "contact": lambda i: f"desk {i}"})
+    assert flags(profile(folder)) == {}
+
+
+def test_a_number_at_the_end_of_other_names(folder):
+    phone_table(folder, {"email2": lambda i: f"a{i}@mailbox.org", "address1": lambda i: f"{i} Baker Street", "address_3": lambda i: f"{i} Mill Road",
+                         "first_name2": lambda i: FIRST[i % 10], "patient_name_2": full, "ip2": lambda i: f"10.0.0.{i}"})
+    assert {c: f["kind"] for (_, c), f in flags(profile(folder)).items()} == {
+        "email2": "email", "address1": "address", "address_3": "address", "first_name2": "person_name", "patient_name_2": "person_name",
+        "ip2": "ip_address"}
+
+
+def test_names_of_people_in_lower_case(folder):
+    """Only for words that name nobody but people; a member or a tenant can be a thing."""
+    phone_table(folder, {"patient_name": lambda i: full(i).lower(), "student_name": lambda i: full(i).upper(),
+                         "guest_name": lambda i: full(i).lower() if i % 2 else full(i), "tenant_name": lambda i: full(i).lower(),
+                         "author_name": lambda i: f"{LAST[i % 10].lower()} software", "teacher_name": lambda i: f"room {i}"})
+    assert {c: f["kind"] for (_, c), f in flags(profile(folder)).items()} == dict.fromkeys(
+        ("patient_name", "student_name", "guest_name"), "person_name")
 
 
 # ---------------------------------------------------------------- passwords and keys

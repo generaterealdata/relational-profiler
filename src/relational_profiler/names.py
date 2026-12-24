@@ -25,6 +25,10 @@ ID_PREFIXES = ("id_", "fk_", "pk_")
 CONTACT_EXACT = {"zip", "zipcode", "zip_code", "postcode", "post_code", "postal_code", "postalcode",
                  "phone", "telephone", "mobile", "fax", "email", "e_mail"}
 CONTACT_SUFFIXES = ("_zip", "_zipcode", "_postcode", "_postal_code", "_phone", "_fax", "_mobile", "_email")
+# Phone numbers under the short and joined names people give them; phone1 and mobile_2 are found without their number.
+PHONE_NAMES = {"cellphone", "cell_phone", "mobilephone", "homephone", "workphone", "officephone", "contactphone", "landline",
+               "whatsapp", "msisdn", "phoneno", "phonenumber", "phonenum", "mobileno", "mobilenumber", "mobilenum", "telno",
+               "telephoneno", "telephonenumber", "cellno", "cellnumber", "faxno", "faxnumber", "telefon", "telefono", "telefone"}
 
 # Suffixes stripped from a column name to find what it refers to ("customer_id" -> "customer").
 KEY_SUFFIXES = ("_id", "_key", "_code", "_sku", "_uuid", "_guid", "_no", "_nr", "_num", "_number", "_ref", "_fk",
@@ -65,6 +69,11 @@ def normalize(name: str) -> str:
     s = _CAMEL_2.sub(r"\1_\2", s)
     s = _NON_ALNUM.sub("_", s).strip("_").lower()
     return s
+
+
+def without_number(name: str) -> str:
+    """phone1, phone_2, first_name2 -> phone, phone, first_name: the normalised name without a number at its end."""
+    return re.sub(r"(?<=[a-z])_?[0-9]{1,2}$", "", normalize(name))
 
 
 def singular(word: str) -> str:
@@ -128,13 +137,14 @@ def id_like_name(col: str) -> bool:
         return True
     if c.startswith(ID_PREFIXES):
         return True
-    return False
+    base = without_number(c)
+    return base in PHONE_NAMES or base != c and contact_name(base) and id_like_name(base)
 
 
 def contact_name(col: str) -> bool:
     """Phone, fax, zip, e-mail: kept as text, but never evidence of a link on their own."""
-    c = normalize(col)
-    return c in CONTACT_EXACT or c.endswith(CONTACT_SUFFIXES)
+    c = without_number(col)
+    return c in CONTACT_EXACT or c in PHONE_NAMES or c.endswith(CONTACT_SUFFIXES)
 
 
 def reference_name(col: str) -> bool:

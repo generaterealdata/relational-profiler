@@ -24,7 +24,7 @@ from itertools import product
 
 from .loader import Column, InputError, Table, qi
 from .names import normalize
-from .sqltext import sql_name, sql_table
+from .sqltext import sql_dates, sql_name, sql_table
 from .util import json_value, n_of, percent, rnd
 
 DATE_KINDS = ("date", "timestamp")
@@ -191,7 +191,7 @@ def period_rule(ctx, t: Table, entity: list[str], a: Column, b: Column, conf: st
         examples = [{"key": json_value(r[0]), **{c: json_value(v) for c, v in zip(entity, r[5:])},
                      a.name: json_value(r[1]), b.name: json_value(r[2]), "previous_start": json_value(r[3]),
                      "previous_end": json_value(r[4])} for r in rows]
-    st, sa, sb = sql_table(t.name), sql_name(a.name), sql_name(b.name)
+    st, (sa, sb) = sql_table(t.name), sql_dates(a, b) or (None, None)
     part = ", ".join(sql_name(c) for c in entity)
     sql = "\n".join([
         "SELECT * FROM (",
@@ -202,7 +202,7 @@ def period_rule(ctx, t: Table, entity: list[str], a: Column, b: Column, conf: st
         f"  WINDOW w AS (PARTITION BY {part} ORDER BY {sa}, {sb})",
         ") p",
         f"WHERE previous_start IS NOT NULL AND (previous_end IS NULL OR previous_end > {sa})",
-        f"ORDER BY {part}, {sa};"])
+        f"ORDER BY {part}, {sa};"]) if sa else None
     summary = (f"{n_of(over, 'row')} of {n:,} ({percent(over / n)}) {'starts' if over == 1 else 'start'} before the previous "
                f"period with the same {who} has ended" if over
                else f"no overlap in all {n_of(n, 'period')} with one before it")

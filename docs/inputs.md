@@ -55,7 +55,11 @@ carries a note in the report that says so.
 | `1.234,50` | a number, when at least one value shows that the comma is the decimal sign |
 | `31/12/2025`, `12/31/2025`, `31.12.2025` | a date, when at least one value of the column shows which part is the day. A column where no value shows it, or where values contradict each other, stays text, with a note |
 | `2025/12/31` | a date |
-| `2025-12-31T10:00:00+02:00` | a timestamp, compared in UTC |
+| `2025-12-31T10:00:00+02:00` | a timestamp, compared in UTC; next to such values, a time without a zone counts as UTC too |
+
+**Dates kept as text** in SQLite, DuckDB, Parquet, SQL dumps, DataFrames and database servers are read by the same rules when
+every value is a valid date. The report then says "stored as text", and its SQL converts the text, so it runs on your data as
+it is.
 
 **Encodings.** UTF-8 with or without a byte-order mark, UTF-16 with one, and Windows-1252 (what Excel on Windows
 writes as "CSV") are read; the report notes when a file was not UTF-8.

@@ -6,7 +6,8 @@ report says "matches in X% of rows, typical gap Y", which way the gaps go, and w
 Real totals often differ because of tax, discounts, shipping, refunds, cancelled or deleted rows and rounding, so this
 is information, never a failure, unless you ask for one with `--fail-on totals`.
 
-Pairs with matching names are found on their own. Name others with `--total` or in the [links file](links-file.md):
+Pairs with matching names are found on their own. So are common pairs such as `total` and `amount`, or `grand_total` and
+`subtotal`, but only when at least 90% of the rows add up. Name others with `--total` or in the [links file](links-file.md):
 
 ```
 relational-profiler profile data/ --total orders.total=order_items.line_total --where "orders: status <> 'cancelled'"

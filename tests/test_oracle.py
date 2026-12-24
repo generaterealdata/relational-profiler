@@ -7,6 +7,7 @@ that may only SELECT.
 
 from __future__ import annotations
 
+import re
 import secrets
 import time
 
@@ -19,8 +20,9 @@ from relational_profiler.loader import InputError
 
 import test_sampling
 from test_databases import (PASSWORD, _check_shop, _reader_url, admin_url, check_documentation_and_charts,
-                            check_password_never_shown, no_server)
+                            check_password_never_shown, check_text_dates, no_server, text_date_tables)
 from test_result import schema
+from test_sql_rows import check_counts, mixed_date_tables
 from test_sampling import (test_composite_orphans_found_when_the_parent_is_sampled,  # noqa: F401 - run here too
                            test_orphans_found_when_the_parent_is_sampled, test_orphans_out_with_a_sampled_parent,
                            test_parent_key_without_an_index_is_not_scanned, test_random_sample,
@@ -229,6 +231,44 @@ def test_every_sql_in_the_report_runs_on_the_server(ora, admin):
                 assert rows is None or got == rows, sql
                 ran += 1
         assert ran >= 9
+    finally:
+        con.close()
+
+
+def test_text_dates(admin):
+    db = admin.schema(";\n".join(text_date_tables("VARCHAR2(40)", date="DATE '{}'", stamp="TIMESTAMP '{}'",
+                                                      zone="TIMESTAMP WITH TIME ZONE")))
+    con = admin.connect(db["url"])
+    with con.cursor() as cur:
+        cur.execute("ALTER SESSION SET TIME_ZONE = 'America/New_York'")
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        check_text_dates(db["url"], run)
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("time, time_as", [("TIMESTAMP", "TIMESTAMP '{}'"), ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP '{} +00:00'")])
+def test_the_sql_lists_the_counted_rows(admin, date_config, time, time_as):
+    names = re.sub(r"\b(orders|customers)\.\w+", lambda m: m[0].upper(), date_config.read_text(encoding="utf-8"))
+    date_config.write_text(names, encoding="utf-8")
+    db = admin.schema(";\n".join(mixed_date_tables(time, day_as="DATE '{}'", time_as=time_as, rows_at_once=1)))
+    con = admin.connect(db["owner_url"])
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        with con.cursor() as cur:
+            cur.execute("ALTER SESSION SET TIME_ZONE = 'America/New_York'")
+        check_counts(profile(db["url"], config=date_config), run)
     finally:
         con.close()
 
