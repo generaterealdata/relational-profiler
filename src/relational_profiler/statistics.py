@@ -13,20 +13,21 @@ import os
 from pathlib import Path
 
 from . import __version__
-from .columns import from_number, number_expr
+from .columns import IN_USE, from_number, number_expr
 from .composite import not_null, tuple_text
-from .loader import Column, Database, Table, qi
+from .loader import WIDE, Column, Database, Table, qi, stack
 from .notebook import Shown, counted
 from .names import normalize, table_stems
 from .pii import counts as pii_counts
 from .pii import values_hidden
 from .result import TOOL_URL, personal_data_findings, source_info, write_text
 from .session import ReadHow, Session, config_for, open_data
-from .util import json_value, n_of, percent, personal_notice, rnd
+from .util import joined, json_value, n_of, percent, personal_notice, rnd
 
 BINS = 20  # about this many bars in a distribution
 COMMON = 8  # common values shown per column
 PATTERNS = 5
+SOME_ROWS = 5_000  # random rows that show whether a column has common patterns at all
 RELATION_ROWS = 50_000  # how columns go together is worked out on at most this many random rows
 MAX_NUMBERS, MAX_CATEGORIES = 30, 20  # columns of a table compared with each other
 MAX_GROUPS = 30  # a column with more different values is not a category
@@ -57,20 +58,23 @@ def explore(path: str | os.PathLike, *, include_values: bool = True, mask_pii: b
     how = ReadHow(schema, sample, sample_method, full, False, max_rows, timeout)
     with open_data(path, how, cfg, ["read", "columns", "links", "orphans", "statistics"], progress=progress, name=name,
                    include_values=include_values, mask_pii=mask_pii) as s:
-        s.steps.start("statistics")
-        tables = [_table(s, t) for t in s.db.each_table()]
-        across = _across(s)
-        db = s.db
-        flags = personal_data_findings(s.pii, names_fail=bool(cfg and cfg.pii_names_fail))
-        return Explore({
-            "tool": {"name": "relational-profiler", "version": __version__, "url": TOOL_URL},
-            "generated_at": generated_at or _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat(),
-            "source": source_info(s),
-            "settings": {"include_values": include_values, "mask_pii": mask_pii, "tips": tips},
-            "summary": {"tables": len(tables), "columns": sum(len(t["columns"]) for t in tables),
-                        "rows": sum(t["rows"] for t in tables), "links": sum(1 for l in s.links if l.accepted),
-                        "sampled_tables": sum(1 for t in tables if t["sample"]), **pii_counts(db, s.pii, include_values)},
-            "tables": tables, "across": across, "findings": flags, "skipped": list(db.skipped), "notes": list(db.notes)})
+        return look(s, {"include_values": include_values, "mask_pii": mask_pii, "tips": tips}, generated_at)
+
+
+def look(s: Session, settings: dict, generated_at: str | None = None) -> Explore:
+    """The statistics of data that is open."""
+    s.steps.start("statistics")
+    tables = [_table(s, t) for t in s.db.each_table()]
+    across, db = _across(s), s.db
+    flags = personal_data_findings(s.pii, names_fail=bool(s.cfg and s.cfg.pii_names_fail))
+    return Explore({
+        "tool": {"name": "relational-profiler", "version": __version__, "url": TOOL_URL},
+        "generated_at": generated_at or _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat(),
+        "source": source_info(s), "settings": settings,
+        "summary": {"tables": len(tables), "columns": sum(len(t["columns"]) for t in tables),
+                    "rows": sum(t["rows"] for t in tables), "links": sum(1 for l in s.links if l.accepted),
+                    "sampled_tables": sum(1 for t in tables if t["sample"]), **pii_counts(db, s.pii, settings["include_values"])},
+        "tables": tables, "across": across, "findings": flags, "skipped": list(db.skipped), "notes": list(db.notes)})
 
 
 class Explore(Shown):
@@ -114,18 +118,19 @@ def _table(s: Session, t: Table) -> dict:
     db = s.db
     linked = {c for l in s.links if l.accepted and l.child_table == t.name for c in (l.child_columns or [l.child_column])}
     keys = set(s.composite[t.name].columns) if t.name in s.composite else {s.chosen.get(t.name)}
-    columns = [_column(s, t, c, "key" if c.name in keys else "link" if c.name in linked else None) for c in t.columns]
+    patterns = _patterns(db, t, [c for c in t.columns if c.is_text and c.distinct > 1 and s.include_values and not values_hidden(c, t.name, db)])
+    columns = [_column(s, t, c, "key" if c.name in keys else "link" if c.name in linked else None, patterns.get(c.name)) for c in t.columns]
     relations, compared = _relations(s, t, columns)
     return {
         "name": t.name, "rows": t.row_count, "estimated_rows": t.estimated_rows, "sample": t.sampled,
         "key": sorted(k for k in keys if k), "columns": columns,
-        "missing": _missing(db, t), "same_rows": _same_rows(db, t, keys), "relations": relations, "compared": compared,
+        "missing": _missing(db, t), "same_rows": _same_rows(db, t), "relations": relations, "compared": compared,
     }
 
 
-def _same_rows(db: Database, t: Table, keys: set) -> int | None:
-    """Rows that are an exact copy of another one. A table with a key cannot have any."""
-    if any(keys) or not t.row_count:
+def _same_rows(db: Database, t: Table) -> int | None:
+    """Rows that are an exact copy of another one. A table with a column that is different in every row, or a key of several, cannot have any."""
+    if not t.row_count or t.several and t.several.unique or any(c.profile and c.profile["unique"] and not c.profile["nulls"] for c in t.columns):
         return None
     return t.row_count - db.con.execute(f"SELECT count(*) FROM (SELECT DISTINCT * FROM {t.sql})").fetchone()[0]
 
@@ -135,14 +140,14 @@ def _missing(db: Database, t: Table, most: int = 8) -> list[dict]:
     some = [c.name for c in t.columns if 0 < c.profile["nulls"] < t.row_count]
     if not some:
         return []
-    flags = " || ".join(f"CASE WHEN {qi(c)} IS NULL THEN '1' ELSE '0' END" for c in some)
-    rows = db.con.execute(f"SELECT {flags} AS p, count(*) AS n FROM {t.sql} GROUP BY 1 ORDER BY n DESC, 1").fetchall()
+    flags = joined([f"CASE WHEN {qi(c)} IS NULL THEN '1' ELSE '0' END" for c in some], " || ")
+    rows = db.con.execute(f"SELECT {flags} AS p, count(*) AS n FROM {t.sql} GROUP BY 1 ORDER BY 2 DESC, 1").fetchall()
     return [{"columns": [c for c, x in zip(some, p) if x == "1"], "rows": n} for p, n in rows if "1" in p][:most]
 
 
 # ------------------------------------------------------------------ one column
 
-def _column(s: Session, t: Table, c: Column, role: str | None) -> dict:
+def _column(s: Session, t: Table, c: Column, role: str | None, patterns: list[dict] | None) -> dict:
     p, rows = c.profile, t.row_count
     if role is None and c.id_like:
         role = "identifier"
@@ -163,15 +168,15 @@ def _column(s: Session, t: Table, c: Column, role: str | None) -> dict:
     values = s.include_values
     if p["distinct"] == 1:
         notes.append("Always the same value")
-    elif c.kind in ("integer", "decimal") and not c.is_text:
+    elif c.kind in ("integer", "decimal") and not c.is_text and not c.id_like:
         out["number"], out["chart"] = _number(s.db, t, c, notes)
     elif c.kind in ("date", "timestamp"):
         out["time"], out["chart"] = _time(s.db, t, c, notes)
-    if c.is_text or c.kind == "boolean" or p["distinct"] == 1:
+    if c.is_text or c.id_like or c.kind == "boolean" or p["distinct"] == 1:
         if p["distinct"] < filled or p["distinct"] == 1:
             out["common"] = _common(s.db, t, c, notes, values)
         if c.is_text and p["length"]:
-            out["text"] = {**p["length"], "patterns": _patterns(s.db, t, c) if values and p["distinct"] > 1 else None}
+            out["text"] = {**p["length"], "patterns": patterns}
             if role is None and p["distinct"] > MAX_GROUPS and p["length"]["min"] < p["length"]["max"]:
                 out["chart"] = _lengths(s.db, t, c)
     if filled > 1 and p["distinct"] == filled and role != "key" and c.kind in ("text", "integer"):
@@ -183,9 +188,19 @@ def share_of(n: float, of: float) -> str:
     return percent(n / of if of else 0)
 
 
-def _number(db: Database, t: Table, c: Column, notes: list[str]) -> tuple[dict | None, dict | None]:
+TOO_LARGE = 1e150  # the square of such a number does not fit in a DOUBLE
+
+
+def _real(c: Column) -> str:
+    """number_expr without what would spoil every statistic: days that are none, and numbers of the size of the largest DOUBLE."""
     x = number_expr(c)
-    ok = f"FROM (SELECT {x} AS x FROM {t.sql}) WHERE x IS NOT NULL AND NOT isnan(x) AND NOT isinf(x)"
+    if c.kind in ("date", "timestamp"):
+        return f"CASE WHEN {IN_USE.format(qi(c.name))} THEN {x} END" if c.low.year < 1000 or c.high.year > 2199 else x
+    return f"CASE WHEN abs({x}) < {TOO_LARGE!r} THEN {x} END" if max(abs(c.low), abs(c.high)) >= TOO_LARGE else x
+
+
+def _number(db: Database, t: Table, c: Column, notes: list[str]) -> tuple[dict | None, dict | None]:
+    ok = f"FROM (SELECT {_real(c)} AS x FROM {t.sql}) WHERE x IS NOT NULL"
     n, lo, hi, mean, sd, q, zeros, negative = db.con.execute(
         f"SELECT count(*), min(x), max(x), avg(x), stddev_samp(x), quantile_cont(x, [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]), "
         f"count(*) FILTER (WHERE x = 0), count(*) FILTER (WHERE x < 0) {ok}").fetchone()
@@ -208,8 +223,12 @@ def _number(db: Database, t: Table, c: Column, notes: list[str]) -> tuple[dict |
                      f"than the average ({_short(mean)})")
     if outliers and outliers / n <= 0.05:
         notes.append(f"{n_of(outliers, 'value')} far away from the rest")
+    if n < c.non_null:
+        notes.append(f"{n_of(c.non_null - n, 'value')} larger than {TOO_LARGE:g} left out here")
     whole = c.kind == "integer"
     from_, to = _without_tails(lo, hi, p1, p99)
+    if to - from_ < 1e-300:
+        return stats, None  # nearer to each other than a step can be
     step = _nice((to - from_) / BINS, whole)
     if whole and to - from_ <= 40:
         step = 1
@@ -258,11 +277,11 @@ PERIODS = (("day", 1, 92), ("week", 7, 250), ("month", 30.4, 4400), ("year", 365
 
 
 def _time(db: Database, t: Table, c: Column, notes: list[str]) -> tuple[dict | None, dict | None]:
-    x, q = number_expr(c), qi(c.name)
-    n, lo, hi, (p1, median, p99) = db.con.execute(
-        f"SELECT count({q}), min({x}), max({x}), quantile_cont({x}, [0.01, 0.5, 0.99]) FROM {t.sql}").fetchone()
+    x, q, real = number_expr(c), qi(c.name), _real(c)
+    n, lo, hi, median, first, last, tails = db.con.execute(
+        f"SELECT count({q}), min({x}), max({x}), quantile_cont({x}, 0.5), min({real}), max({real}), quantile_cont({real}, [0.01, 0.99]) FROM {t.sql}").fetchone()
     day = 1 if c.kind == "date" else 86400
-    from_, to = _without_tails(lo, hi, p1, p99)
+    from_, to = (lo, lo) if first is None else _without_tails(first, last, *tails)
     unit = next(u for u, _, most in PERIODS if (to - from_) / day <= most)
     first, last = (_dt.date.fromisoformat(str(from_number(c, v))[:10]) for v in (from_, to))
     marks = _periods(first, last, unit)
@@ -284,6 +303,8 @@ def _periods(first: _dt.date, last: _dt.date, unit: str) -> list[_dt.date]:
     out = []
     while d <= last:
         out.append(d)
+        if d.year == _dt.MAXYEAR:
+            break  # there is no next year
         if unit in ("day", "week"):
             d += _dt.timedelta(1 if unit == "day" else 7)
         elif unit == "month":
@@ -295,7 +316,7 @@ def _periods(first: _dt.date, last: _dt.date, unit: str) -> list[_dt.date]:
 
 def _common(db: Database, t: Table, c: Column, notes: list[str], values: bool) -> list[dict] | None:
     q = qi(c.name)
-    rows = db.con.execute(f"SELECT {q}, count(*) AS n FROM {t.sql} WHERE {q} IS NOT NULL GROUP BY 1 ORDER BY n DESC, 1 "
+    rows = db.con.execute(f"SELECT {q}, count(*) FROM {t.sql} WHERE {q} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 "
                           f"LIMIT {COMMON}").fetchall()
     filled = t.row_count - c.profile["nulls"]
     if len(rows) > 1 and rows[0][1] / filled >= 0.95:
@@ -305,20 +326,33 @@ def _common(db: Database, t: Table, c: Column, notes: list[str], values: bool) -
     return [{"value": json_value(v, 60), "rows": n} for v, n in rows] if values else None
 
 
-def _patterns(db: Database, t: Table, c: Column) -> list[dict] | None:
-    """What the values look like: A a capital, a a small letter, 9 a digit; ... for more of the same when lengths vary."""
-    shape = f"left({qi(c.name)}, 40)"
+def _patterns(db: Database, t: Table, cols: list[Column]) -> dict[str, list[dict]]:
+    """What the values of text columns look like: A a capital, a a small letter, 9 a digit; ... for more of the same when lengths vary."""
+    shape, short, out = "left(v, 40)", "p", {}
     for of, to in (("[0-9]", "9"), (r"\p{Lu}", "A"), (r"[\p{Ll}\p{Lo}]", "a")):
         shape = f"regexp_replace({shape}, '{of}', '{to}', 'g')"
-    if c.profile["length"]["min"] != c.profile["length"]["max"]:
-        for letter in "Aa9":
-            shape = f"regexp_replace({shape}, '{letter}{{2,}}', '{letter}\u2026', 'g')"
-    rows = db.con.execute(f"SELECT {shape} AS p, count(*) AS n FROM {t.sql} WHERE {qi(c.name)} IS NOT NULL GROUP BY 1 "
-                          f"ORDER BY n DESC, 1 LIMIT {PATTERNS}").fetchall()
-    filled = t.row_count - c.profile["nulls"]
-    if sum(n for _, n in rows) < 0.6 * filled:
-        return None  # free text: no pattern says much
-    return [{"pattern": p, "rows": n} for p, n in rows]
+    for letter in "Aa9":
+        short = f"regexp_replace({short}, '{letter}{{2,}}', '{letter}\u2026', 'g')"
+
+    def most_common(part: list[Column], rows: str) -> list[list[dict]]:
+        vary = ", ".join(str(i) for i, c in enumerate(part) if c.profile["length"]["min"] != c.profile["length"]["max"]) or "-1"
+        found: list[list[dict]] = [[] for _ in part]
+        each = f"SELECT i, v, count(*) AS k FROM {stack([f'CAST({qi(c.name)} AS VARCHAR)' for c in part], rows)} WHERE v IS NOT NULL GROUP BY 1, 2"
+        for i, x, n in db.con.execute(  # each value once: the patterns take most of the time
+                f"SELECT i, CASE WHEN i IN ({vary}) THEN {short} ELSE p END AS x, sum(k) AS n FROM (SELECT i, {shape} AS p, k FROM ({each})) GROUP BY 1, 2 "
+                f"QUALIFY row_number() OVER (PARTITION BY i ORDER BY n DESC, x) <= {PATTERNS} ORDER BY i, n DESC, x").fetchall():
+            found[i].append({"pattern": x, "rows": n})
+        return found
+
+    for start in range(0, len(cols), WIDE):
+        part = cols[start:start + WIDE]
+        if t.row_count > 10 * SOME_ROWS:  # random keys and free text have no common form, and some of the rows show that
+            some = f"(SELECT {', '.join(qi(c.name) for c in part)} FROM {t.sql} USING SAMPLE reservoir({SOME_ROWS} ROWS) REPEATABLE (7))"
+            filled = db.con.execute(f"SELECT {', '.join(f'count({qi(c.name)})' for c in part)} FROM {some}").fetchall()[0]
+            part = [c for c, x, n in zip(part, most_common(part, some), filled) if n < SOME_ROWS / 10 or sum(r["rows"] for r in x) >= 0.4 * n]
+        # free text: no pattern says much
+        out |= {c.name: x for c, x in zip(part, most_common(part, t.sql) if part else []) if x and sum(r["rows"] for r in x) >= 0.6 * c.non_null}
+    return out
 
 
 def _lengths(db: Database, t: Table, c: Column) -> dict:
@@ -341,8 +375,9 @@ def _is_number(s: Session, t: Table, c: Column) -> bool:
 
 
 def _is_category(s: Session, t: Table, c: Column) -> bool:
-    """A few different values that come back again and again, and are not a key, a number or a person."""
-    return ((c.is_text or c.kind == "boolean" or (c.kind == "integer" and c.distinct == 2)) and (t.name, c.name) not in s.db.personal
+    """A few different values that come back again and again, and are not a key or a number; of people only those that may be shown, by their whole names."""
+    at = (t.name, c.name)
+    return ((c.is_text or c.kind == "boolean" or (c.kind == "integer" and c.distinct == 2)) and (at not in s.db.personal or c.full_names and at not in s.db.hidden)
             and 2 <= c.distinct <= MAX_GROUPS and c.distinct * 5 <= c.non_null and c.name != s.chosen.get(t.name))
 
 
@@ -358,7 +393,7 @@ def _relations(s: Session, t: Table, shown: list[dict]) -> tuple[list[dict], dic
     if t.row_count < MIN_ROWS or len(numbers) + len(groups) < 2:
         return [], {"rows": 0, "columns": 0}
     part = f" USING SAMPLE reservoir({RELATION_ROWS} ROWS) REPEATABLE (42)" if t.row_count > RELATION_ROWS else ""
-    cols = [f"{number_expr(c)} AS n{i}" for i, c in enumerate(numbers)] + \
+    cols = [f"{_real(c)} AS n{i}" for i, c in enumerate(numbers)] + \
            [f"CAST({qi(c.name)} AS VARCHAR) AS g{i}" for i, c in enumerate(groups)]
     db.con.execute(f"CREATE OR REPLACE TEMP TABLE __rp_pairs AS SELECT {', '.join(cols)} FROM {t.sql}{part}")
     n = min(t.row_count, RELATION_ROWS)

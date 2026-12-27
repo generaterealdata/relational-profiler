@@ -79,3 +79,16 @@ def test_frames_with_a_links_file(tmp_path):
     assert link["child"]["column"] == "buyer" and link["health"]["orphans"]["rows"] == 1
     p.html()
     p.markdown()
+
+
+def test_whole_numbers_with_gaps_are_whole_numbers():
+    """pandas keeps them as 1.0, 2.0 and NaN. A price that has cents stays a decimal, and so does one without gaps."""
+    pd = pytest.importorskip("pandas")
+    n = 60
+    parent = [float("nan") if i < 6 else float(i // 3 + 1) for i in range(1, n + 1)]
+    replies = pd.DataFrame({"id": range(1, n + 1), "parent": parent, "likes": [float("nan") if i % 9 == 0 else float(i % 7) for i in range(n)],
+                            "score": [float("nan") if i % 9 == 0 else i / 4 for i in range(n)], "weight": [float(i) for i in range(n)]})
+    p = rp.profile({"replies": replies})
+    assert {c["name"]: c["type"] for c in p.data["tables"][0]["columns"] if c["name"] != "id"} == {"parent": "integer", "likes": "integer", "score": "decimal", "weight": "decimal"}
+    assert [l["id"] for l in p.accepted_links] == ["replies.parent -> replies.id"]
+    assert str(replies["parent"].dtype) == "float64"  # the data of the caller is not changed

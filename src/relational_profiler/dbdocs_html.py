@@ -9,9 +9,9 @@ from urllib.parse import quote
 from .brand import docs_url
 from .descriptions import Descriptions
 from .erd import LINK_ORIGIN, svg
-from .exports import key_columns, key_origin, link_columns
+from .exports import key_columns, key_found, key_origin, link_columns
 from .keys import ACCEPTED_STATUSES
-from .page import SOURCES, ZOOM, ZOOM_JS, page, tips_html
+from .page import SOURCES, ZOOM, ZOOM_JS, also, page, tips_html
 from .util import column_type, is_personal, n_of, not_shown
 
 e = html.escape
@@ -62,7 +62,7 @@ def index_page(d: dict, texts: Descriptions, files: dict[str, str]) -> str:
     embedded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     nav = [("#tables", "Tables")] + ([("#diagram", "Diagram"), ("#links", "Links")] if drawing else [])
     return page({**d, "notices": []}, "documentation", "".join(out), nav=nav, css=CSS, js=f"var DATA={embedded};{ZOOM_JS}{SEARCH_JS}",
-                shown=sum(personal_shown(d, t) for t in d["tables"]),
+                shown=sum(personal_shown(d, t) for t in d["tables"]), depth=1,
                 meta=f"{SOURCES.get(d['source']['kind'], d['source']['kind'])} \u00b7 {n_of(d['summary']['tables'], 'table')}")
 
 
@@ -93,8 +93,8 @@ def table_page(d: dict, t: dict, texts: Descriptions, files: dict[str, str]) -> 
         nav.append(("#checks", "Checks and rules"))
         body.append(f'<section id="checks"><h2>Checks and rules</h2>{checks}</section>')
     return page({**d, "notices": []}, "documentation", "".join(body), nav=nav, css=CSS, title=f"{name} \u2013 {d['source']['name']}", heading=name,
-                shown=personal_shown(d, t),
-                meta=f"table of {d['source']['name']}", above='<p class="up"><a href="../index.html">\u2190 All tables</a></p>')
+                shown=personal_shown(d, t), depth=2, meta=f"table of {d['source']['name']}",
+                above=f'<p class="up"><a href="../index.html">\u2190 All tables</a>{also(name, "documentation", 2)}</p>')
 
 
 # ------------------------------------------------------------------ parts
@@ -117,7 +117,7 @@ def _names(names: list[str], pages: dict[str, str]) -> str:
 
 def _key(t: dict) -> str:
     key = key_columns(t)
-    found = ' <span class="muted small">(found in the data)</span>' if key and key_origin(t) == "inferred" else ""
+    found = f' <span class="muted small">({key_found(t)})</span>' if key and key_origin(t) == "inferred" else ""
     return ", ".join(f'<span class="cname">{e(c)}</span>' for c in key) + found
 
 
@@ -217,13 +217,22 @@ def known_rules(d: dict, table: str) -> tuple[list[tuple], list[tuple]]:
     own = [(None if c["id"] == c["rule"] else c["id"], c["rule"], c.get("where")) for c in d.get("checks") or [] if c["table"] == table]
     if not d["summary"]["rows"]:
         return own, []
-    found = [(f"{r['parent']['table']}.{r['parent']['column']} is the sum of {r['child']['table']}.{r['child']['column']}", r["mismatches"])
-             for r in d["totals"] if table in (r["parent"]["table"], r["child"]["table"])]
+    found = [(_total_in_words(r), r["mismatches"]) for r in d["totals"] if table in (r["parent"]["table"], r["child"]["table"])]
     found += [(f"{r['later']['table']}.{r['later']['column']} is not before {r['earlier']['table']}.{r['earlier']['column']}", r["violations"])
               for r in d.get("date_checks") or []
               if table in (r["later"]["table"], r["earlier"]["table"]) and not r.get("likely_meaning_differs")]
     found += [(r["rule"], r["exceptions"]) for r in d.get("rules") or [] if r["table"] == table and r["kind"] not in NEED_VALUES]
     return own, [(rule, bool(broken)) for rule, broken in found]
+
+
+def _total_in_words(r: dict) -> str:
+    """orders.total is the sum of order_items.line_total. A total of more than one column is written as in the report."""
+    total, child, how = f"{r['parent']['table']}.{r['parent']['column']}", r["child"], r.get("how") or "sum"
+    if len(r["parent"].get("columns") or [0]) > 1 or len(child.get("columns") or [0]) > 1:
+        return r["id"]
+    if how == "count":
+        return f"{total} is the number of {child['table']} rows"
+    return f"{total} is the {how} of {child['table']}.{child['column']}"
 
 
 def _checks(d: dict, table: str) -> str:

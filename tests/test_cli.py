@@ -30,7 +30,7 @@ def test_profile_writes_outputs(folder, tmp_path, capsys):
         assert (out / name).stat().st_size > 0
     text = capsys.readouterr().out
     assert "Orphans: 1 row in 1 link" in text
-    assert json.loads((out / "r.json").read_text("utf-8"))["schema_version"] == "1.0"
+    assert json.loads((out / "r.json").read_text("utf-8"))["schema_version"] == "1.1"
 
 
 def test_fail_on_orphans(folder, tmp_path, capsys):

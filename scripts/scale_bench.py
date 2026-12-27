@@ -98,7 +98,8 @@ def child(folder: str, sample: int | None, method: str, quick: bool) -> None:
     print(json.dumps({"seconds": round(secs, 1), "peak_mb": round(peak_mb()), "links": links,
                       "wrong_totals": total and total["exceptions"],
                       "other_findings": [f["message"][:150] for f in p.data["findings"]
-                                         if f["kind"] in ("rule", "dates", "input", "possible_links", "no_key")]}))
+                                         if (f["severity"] != "note" or f["kind"] in ("input", "possible_links"))
+                                         and not (f["kind"] == "orphans" or (f.get("rule") or "").startswith("orders.line_total"))]}))
 
 
 def main() -> int:

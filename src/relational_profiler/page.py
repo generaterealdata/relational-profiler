@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import html
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from .brand import BRAND, COPY_TEXT, COPY_URL, LOGO_HTML, REPORT_URL, copy_link, tips
 from .util import n_of, personal_notice
@@ -12,6 +15,45 @@ SOURCES = {"folder": "folder of files", "csv": "CSV file", "parquet": "Parquet f
            "postgresql": "PostgreSQL database", "mysql": "MySQL database", "sqlserver": "SQL Server database",
            "oracle": "Oracle database", "dataframe": "DataFrames", "json": "JSON file", "excel": "Excel workbook",
            "zip": "zip file", "duckdb": "DuckDB database", "sqldump": "SQL dump"}
+
+
+@dataclass
+class Together:
+    """Pages that were written together and refer to each other (allpages.py). Addresses are seen from the folder that holds them."""
+    pages: list[tuple[str, str, str]] = field(default_factory=list)  # (kind of page, its name in the tabs, address)
+    tables: dict[str, dict[str, str]] = field(default_factory=dict)  # table -> kind of page -> address
+    columns: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)  # (table, column) -> (address, what was found)
+
+
+_together: ContextVar[Together] = ContextVar("relational_profiler_pages", default=Together())
+
+
+@contextmanager
+def together(pages: Together):
+    token = _together.set(pages)
+    try:
+        yield
+    finally:
+        _together.reset(token)
+
+
+def tabs(what: str, depth: int = 0) -> str:
+    """The way to the other pages, when there are any. depth: how many folders below them this page is."""
+    items = "".join(f'<a href="{e("../" * depth + to)}"{" aria-current=page" if kind == what else ""}>{e(label)}</a>'
+                    for kind, label, to in _together.get().pages)
+    return f'<nav class="pages" aria-label="Pages">{items}</nav>' if items else ""
+
+
+def also(table: str, here: str, depth: int = 0) -> str:
+    """Links to the same table on the other pages."""
+    at = _together.get().tables.get(table, {})
+    return "".join(f'<a class="also" href="{e("../" * depth + at[k])}">{label}</a>' for k, label in
+                   (("report", "problems"), ("explore", "charts"), ("documentation", "documentation")) if k != here and k in at)
+
+
+def found_in(table: str, column: str) -> list[tuple[str, str]]:
+    """(address, what it says): what the report beside this page says about a column."""
+    return _together.get().columns.get((table, column), [])
 
 
 def when(d: dict) -> str:
@@ -34,9 +76,9 @@ def tips_html(d: dict) -> str:
 
 
 def page(d: dict, what: str, body: str, *, nav=(), js: str = "", css: str = "", title: str | None = None,
-         heading: str | None = None, meta: str | None = None, above: str = "", shown: int = 0) -> str:
+         heading: str | None = None, meta: str | None = None, above: str = "", shown: int = 0, depth: int = 0) -> str:
     """A whole HTML page. what: the kind of page, for its small title. nav: [(address, label)]. above: HTML over the
-    heading (a way back to the index). shown: how many columns on the page show personal data."""
+    heading (a way back to the index). shown: how many columns on the page show personal data. depth: see tabs()."""
     name, tool = d["source"]["name"] or "", d["tool"]
     notices = "".join(f'<p class="notice" role="status">{e(x)}.</p>' for x in d.get("notices") or [])
     if shown:
@@ -54,7 +96,7 @@ def page(d: dict, what: str, body: str, *, nav=(), js: str = "", css: str = "", 
         f'<header><div class="wrap"><div class="topline"><div class="eyebrow">relational-profiler {e(what)}</div>'
         f'<div class="credit">{LOGO_HTML}<span>relational-profiler \u00b7 by <a href="{e(REPORT_URL)}" '
         f'rel="noopener">{BRAND}</a></span></div></div>',
-        f"{above}<h1>{e(heading or name)}</h1>",
+        f"{tabs(what, depth)}{above}<h1>{e(heading or name)}</h1>",
         f'<p class="meta">{e(meta_line(d) if meta is None else meta)}</p>',
         f'<nav class="toc">{links}</nav></div></header>',
         f'<main class="wrap">{notices}{body}</main>',
@@ -95,6 +137,11 @@ a.docs{font-size:12px;font-weight:400;margin-left:8px;white-space:nowrap}
 .tip .tlabel{font-weight:600;margin-right:6px}
 h1{font-size:26px;margin:4px 0 2px;font-weight:650;word-break:break-word}
 .meta{color:var(--muted);margin:0 0 14px}
+nav.pages{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 10px}
+nav.pages a{padding:5px 14px;border:1px solid var(--border);border-radius:999px;color:var(--text);font-weight:500}
+nav.pages a:hover{border-color:var(--strong);text-decoration:none}
+nav.pages a[aria-current]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+a.also{font-size:12px;margin-left:10px;white-space:nowrap}
 nav.toc{display:flex;gap:4px;flex-wrap:wrap}
 nav.toc a{padding:8px 12px;border-bottom:2px solid transparent;color:var(--muted);font-weight:500}
 nav.toc a:hover{color:var(--text);border-bottom-color:var(--strong);text-decoration:none}
@@ -109,6 +156,8 @@ font-size:12px;text-align:center;color:var(--muted);margin-left:4px}
 .notice{margin:18px 0 0;padding:12px 16px;border:1px solid var(--warn);border-left-width:5px;border-radius:8px;
 background:var(--warn-soft);font-weight:600}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px;margin-top:20px}
+.tiles.wide{grid-template-columns:repeat(auto-fit,minmax(176px,1fr))}
+.tiles.nine{grid-template-columns:repeat(auto-fit,minmax(max(132px,20% - 10px),1fr))}
 .tile{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px}
 .tile.bad{border-color:var(--bad);background:var(--bad-soft)}
 .tile.warn{border-color:var(--warn);background:var(--warn-soft)}
@@ -120,6 +169,8 @@ ul.findings{list-style:none;padding:0;margin:0;background:var(--surface);border:
 border-radius:10px;overflow:hidden}
 ul.findings li{display:flex;gap:12px;padding:9px 14px;border-top:1px solid var(--border);align-items:baseline}
 ul.findings li:first-child{border-top:0}
+@media screen{ul.findings li.rest{display:none}}@media print{ul.findings li.fold{display:none}}
+.said,.total-sum strong,details.maybe summary span{white-space:pre-wrap}
 .sev{flex:0 0 66px;font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 li.problem .sev{color:var(--bad)}li.warning .sev{color:var(--warn)}li.note .sev{color:var(--muted)}
 .legend{color:var(--muted);font-size:13px;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
@@ -190,7 +241,6 @@ details.rejected-block>summary{cursor:pointer}
 .fix{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)}
 .fix h4{margin:0 0 2px;font-size:13.5px}
 .fix p{margin:2px 0 6px}
-table.keys{max-width:420px}
 .sql{position:relative}
 .sql pre{background:var(--code);border-radius:8px;padding:10px 12px;margin:4px 0 0;overflow:auto;white-space:pre}
 .sql button.copy{position:absolute;right:8px;top:6px;margin:0}
@@ -212,11 +262,25 @@ letter-spacing:.03em;padding:8px 10px;border-bottom:1px solid var(--strong);whit
 table.grid td{padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:top}
 table.grid tr:last-child td{border-bottom:0}
 table.grid th.num{text-align:right}
-table.small{max-width:640px;margin-top:6px}table.same{max-width:none;width:auto}
+table.small{width:auto;min-width:min(640px,100%);margin-top:6px}table.small code{word-break:normal;overflow-wrap:break-word}
+table.small.same,table.small.where{min-width:0}table.small.keys{min-width:0;width:420px}
 table.same tbody+tbody .how td{border-top:1px solid var(--strong)}table.same .how td{padding-top:12px}
 .filter{margin:0 0 10px}
-.filter input{width:100%;max-width:380px;padding:7px 10px;border:1px solid var(--strong);border-radius:6px;
+.filter input,.filter select{width:100%;max-width:380px;padding:7px 10px;border:1px solid var(--strong);border-radius:6px;
 background:var(--surface);color:var(--text);font:inherit}
+.find{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:12px;scroll-margin-top:10px}
+.filter.find input,.filter.find select{width:auto;max-width:240px;padding:4px 8px;font-size:13px}
+button.topic{padding:4px 11px;border:1px solid var(--strong);border-radius:14px;background:var(--surface);color:var(--text);
+cursor:pointer;font:inherit;font-size:13px}
+button.topic span{color:var(--muted)}button.topic:hover{border-color:var(--accent)}
+button.topic.on{border-color:var(--accent);background:var(--accent-soft)}
+table.where{border:1px solid var(--border);border-radius:10px;margin:0 0 6px}
+table.where td{padding:3px 10px}table.where td:first-child{font-weight:600}
+table.where button{min-width:34px;padding:1px 8px;border:1px solid transparent;border-radius:6px;background:var(--head);color:var(--text);
+cursor:pointer;font:inherit;font-size:13px;font-variant-numeric:tabular-nums}
+table.where button:hover{border-color:currentColor}
+table.where .warning{background:var(--warn-soft);color:var(--warn)}table.where .problem{background:var(--bad-soft);color:var(--bad)}
+details.maybe>summary{cursor:pointer}details.maybe summary span{margin-left:8px}
 details.table{background:var(--surface);border:1px solid var(--border);border-radius:10px;margin-bottom:10px}
 details.table>summary{display:flex;gap:16px;flex-wrap:wrap;align-items:baseline;padding:11px 16px;cursor:pointer}
 details.table[open]>summary{border-bottom:1px solid var(--border)}

@@ -44,5 +44,9 @@ Problems planted on purpose, so the report has something to find:
    swapped in the name and the same e-mail address. The report's "Possible duplicates" section shows the pair with
    the values that match. With --mask-pii it shows only their keys.
 
+9. Values that look wrong: customer 47 signed up on 1900-01-01, which stands for "not known"; product 000284 is in
+   the category "paint" while the others say "Paint"; and the name of product 001099 has a broken letter, because it
+   was saved in one encoding and read in another. The report's "Values and rows that look wrong" section shows them.
+
 descriptions.yml holds what someone wrote about the tables, for the documentation. The demo command copies it beside the pages
 it writes, so you can change the copy and run the demo again.

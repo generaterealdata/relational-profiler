@@ -10,7 +10,7 @@ from .brand import BRAND, MARKDOWN_URL
 from .dbdocs_html import about, accepted_links, column_about, example_values, known_rules, made_from, personal_shown
 from .descriptions import Descriptions
 from .erd import LINK_ORIGIN, mermaid
-from .exports import key_columns, key_origin, link_columns
+from .exports import key_columns, key_found, key_origin, link_columns
 from .util import column_type, is_personal, n_of, not_shown, personal_notice
 
 MARKER = "<!-- Written by relational-profiler. The next run replaces this file; write your own texts in {texts}. -->"
@@ -87,7 +87,7 @@ def _to_do(d: dict, texts: Descriptions) -> list[str]:
 
 def _key(t: dict) -> str:
     key = key_columns(t)
-    return ", ".join(_code(c) for c in key) + (" (found in the data)" if key and key_origin(t) == "inferred" else "")
+    return ", ".join(_code(c) for c in key) + (f" ({key_found(t)})" if key and key_origin(t) == "inferred" else "")
 
 
 def _names(names: set[str], pages: dict[str, str]) -> str:

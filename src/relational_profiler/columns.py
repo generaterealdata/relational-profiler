@@ -5,11 +5,15 @@ from __future__ import annotations
 import datetime as _dt
 import math
 
-from .loader import Column, Database, Table, qi
+from .loader import FEW, Column, Database, Table, qi
 from .util import json_value, rnd
 
-TOP_N = 5
+TOP_N, ALL_UP_TO = 5, 20  # the most frequent values of a column; all of them when there are so few
 HIST_BINS = 12
+LAST_SECOND = 253402300799  # 9999-12-31 23:59:59, the last one that Python knows; with parts of a second behind it, it would be rounded up
+IN_USE = "year({}) BETWEEN 1000 AND 2199"  # other days stand for "not known" (0001-01-01) or "no end" (9999-12-31), or are mistakes (0024-05-01)
+NOT_EXACT, MAX_DIGITS = 16, 38  # whole numbers from this length on can be the same as DOUBLE when they differ, and longer ones than this fit into no type
+LARGE = 1_000_000  # rows: from here on, counting the different values of several columns at once takes much more memory and time than one after the other
 
 
 def profile_columns(db: Database, include_values: bool = True) -> None:
@@ -19,10 +23,10 @@ def profile_columns(db: Database, include_values: bool = True) -> None:
 
 
 def _profile_table(db: Database, t: Table, include_values: bool) -> None:
-    if not t.columns:
-        return
-    parts = []
-    for i, c in enumerate(t.columns):
+    parts: list[str] = []
+    large = t.row_count >= LARGE
+    row: dict = {f"{k}{i}": 0 for i in range(len(t.columns)) for k in ("nn", "nd")}
+    for i, c in enumerate(t.columns if t.row_count else []):
         q = qi(c.name)
         parts.append(f"count({q}) AS nn{i}")
         parts.append(f"count(DISTINCT {q}) AS nd{i}")
@@ -33,19 +37,26 @@ def _profile_table(db: Database, t: Table, include_values: bool) -> None:
         elif c.kind in ("integer", "decimal", "date", "timestamp", "boolean", "text"):
             parts.append(f"min({q}) AS mn{i}")
             parts.append(f"max({q}) AS mx{i}")
-        if c.kind in ("integer", "decimal") and not c.is_text:
+        if c.kind in ("integer", "decimal") and not c.is_text and not c.id_like:  # the average of a customerid says nothing
             parts.append(f"avg({q}) AS av{i}")
         if c.is_text:
             parts.append(f"min(length({q})) AS ln{i}")
             parts.append(f"max(length({q})) AS lx{i}")
             parts.append(f"avg(length({q})) AS la{i}")
             parts.append(f"count(*) FILTER (WHERE {q} <> trim({q})) AS ws{i}")
-            parts.append(f"count(DISTINCT lower(trim({q}))) AS nf{i}")
-    res = db.con.execute(f"SELECT {', '.join(parts)} FROM {t.sql}")
-    row = dict(zip([d[0] for d in res.description], res.fetchone()))
+            folded = f"lower(trim({q}))"
+            parts.append(f"count(*) FILTER (WHERE {folded} <> {q}) AS od{i}" if large else f"count(DISTINCT {folded}) AS nf{i}")
+        if large or sum(p.startswith("count(DISTINCT") for p in parts) >= FEW - 1 or c is t.columns[-1]:
+            res = db.con.execute(f"SELECT {', '.join(parts)} FROM {t.sql}")
+            row |= dict(zip([d[0] for d in res.description], res.fetchone()))
+            parts = []
+        if large and c.is_text:  # order numbers have no capitals, and are counted once
+            row[f"nf{i}"] = db.con.execute(f"SELECT count(DISTINCT {folded}) FROM {t.sql}").fetchone()[0] if row[f"od{i}"] else row[f"nd{i}"]
     rows = t.row_count
     for i, c in enumerate(t.columns):
-        nn, nd = row[f"nn{i}"], row[f"nd{i}"]
+        nn, nd, q = row[f"nn{i}"], row[f"nd{i}"], qi(c.name)
+        if c.kind == "integer" and c.is_text and nn and NOT_EXACT <= row[f"lx{i}"] <= MAX_DIGITS:
+            row[f"mn{i}"], row[f"mx{i}"] = db.con.execute(f"SELECT arg_min(v, n), arg_max(v, n) FROM (SELECT {q} AS v, TRY_CAST(trim({q}) AS HUGEINT) AS n FROM {t.sql})").fetchone()
         p = {
             "rows": rows,
             "nulls": rows - nn,
@@ -87,16 +98,26 @@ def _profile_table(db: Database, t: Table, include_values: bool) -> None:
         elif nd == 1 and rows > 1:
             p["warnings"].append("one value only (a constant column)")
         if include_values and nn and nd < nn:
-            p["top_values"] = _top_values(db, t, c)
-        if nn and nd > 1 and not c.is_text and c.kind in ("integer", "decimal", "date", "timestamp"):
-            p["histogram"] = _histogram(db, t, c, row[f"mn{i}"], row[f"mx{i}"])
+            p["top_values"] = _top_values(db, t, c, nd if nd <= ALL_UP_TO else TOP_N)
+        if nn and not c.is_text and c.kind in ("integer", "decimal", "date", "timestamp"):
+            c.low, c.high = row[f"mn{i}"], row[f"mx{i}"]
+            p["histogram"] = _histogram(db, t, c, c.low, c.high) if nd > 1 and not c.id_like else None
+            c.bins = [b["count"] for b in p["histogram"]["bins"]] if p["histogram"] else None
+        if nn and nn == rows:
+            c.always_filled = row[f"ln{i}"] > 0 and not row[f"ws{i}"] if c.is_text else c.kind not in ("integer", "decimal") or c.low > 0 or c.high < 0
         c.profile = p
 
 
-def _top_values(db: Database, t: Table, c: Column) -> list[dict]:
+def number_type(*cols: Column) -> str:
+    """What the numbers of these columns are compared in: whole ones digit by digit, as every database does."""
+    whole = all(c.kind == "integer" and (not c.is_text or ((c.profile or {}).get("length") or {"max": 0})["max"] <= MAX_DIGITS) for c in cols)
+    return "HUGEINT" if whole else "DOUBLE"
+
+
+def _top_values(db: Database, t: Table, c: Column, most: int) -> list[dict]:
     q = qi(c.name)
     rows = db.con.execute(
-        f"SELECT {q}, count(*) AS n FROM {t.sql} WHERE {q} IS NOT NULL GROUP BY {q} ORDER BY n DESC, {q} LIMIT {TOP_N}"
+        f"SELECT {q}, count(*) AS n FROM {t.sql} WHERE {q} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {most}"
     ).fetchall()
     return [{"value": json_value(v), "count": n} for v, n in rows]
 
@@ -122,17 +143,28 @@ def from_number(c: Column, x: float):
     if c.kind == "date":
         return (_dt.date(1970, 1, 1) + _dt.timedelta(days=math.floor(x))).isoformat()
     if c.kind == "timestamp":
-        return (_dt.datetime(1970, 1, 1) + _dt.timedelta(seconds=x)).isoformat(timespec="seconds")
+        return (_dt.datetime(1970, 1, 1) + _dt.timedelta(seconds=min(x, LAST_SECOND))).isoformat(timespec="seconds")
     if c.kind == "integer":
         return int(round(x))
     return rnd(x, 6)
 
 
 def _histogram(db: Database, t: Table, c: Column, mn, mx) -> dict | None:
+    """How many rows each part between the smallest and the largest value has. Days that stand for something else (0001-01-01, 9999-12-31) would
+    squeeze all others into one bar, so they are only counted (below, above)."""
+    q, where, beside = qi(c.name), f"{qi(c.name)} IS NOT NULL", {}
+    if c.kind in ("date", "timestamp") and (mn.year < 1000 or mx.year > 2199):
+        where = IN_USE.format(q)
+        mn, mx, below, above = db.con.execute(
+            f"SELECT min({q}) FILTER (WHERE {where}), max({q}) FILTER (WHERE {where}), count(*) FILTER (WHERE year({q}) < 1000), "
+            f"count(*) FILTER (WHERE year({q}) > 2199) FROM {t.sql}").fetchall()[0]
+        if mn is None:
+            return None
+        beside = {"below": below, "above": above}
     lo, hi = _to_num(c, mn), _to_num(c, mx)
-    if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
-        return None
     span = hi - lo
+    if not math.isfinite(span) or span <= 0:
+        return None
     bins = HIST_BINS
     if c.kind in ("integer", "date") and span + 1 <= HIST_BINS:
         bins = int(span) + 1
@@ -142,7 +174,7 @@ def _histogram(db: Database, t: Table, c: Column, mn, mx) -> dict | None:
     x = number_expr(c)
     rows = db.con.execute(
         f"SELECT least(CAST(floor(({x} - {lo!r}) / {width!r}) AS INTEGER), {bins - 1}) AS b, count(*) "
-        f"FROM {t.sql} WHERE {qi(c.name)} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        f"FROM {t.sql} WHERE {where} GROUP BY 1 ORDER BY 1"
     ).fetchall()
     counts = [0] * bins
     for b, n in rows:
@@ -154,4 +186,4 @@ def _histogram(db: Database, t: Table, c: Column, mn, mx) -> dict | None:
         start = lo + b * width
         end = start if per_value else (hi if b == bins - 1 else start + width)
         out.append({"from": from_number(c, start), "to": from_number(c, end), "count": counts[b]})
-    return {"per_value": per_value, "bins": out}
+    return {"per_value": per_value, "bins": out, **beside}

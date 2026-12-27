@@ -13,13 +13,12 @@ from .composite import composite_links, find_composite_keys
 from .config import Config, find_config, load_config
 from .health import check_links
 from .keys import (DEFAULT_MIN_SCORE, NO_KEY_LEFT_WARNING, NO_KEY_WARNING, STATUSES, Link, find_links,
-                   find_primary_keys)
+                   find_primary_keys, mark_keys)
 from .loader import Database, InputError, ReadOptions, frame_label, load, load_frames, stop_if_full
 from .pii import detect as detect_pii
 from .pii import scrub_profiles
 from .progress import Steps, make_bar
 from .sqltext import dialect
-from .util import n_of
 
 QUICK_ROWS = 100_000  # rows read of each table with --quick: fewer save no time, more cost it (docs/large-files.md)
 
@@ -35,6 +34,7 @@ class ReadHow:
     max_rows: int | None = None
     timeout: float | None = None
     mentioned: set = field(default_factory=set)  # the words in the user's own conditions, in lower case
+    as_text: set = field(default_factory=set)  # the names in them that are not only used as numbers
 
 
 @dataclass
@@ -87,7 +87,7 @@ def _read(path, how: ReadHow, cfg: Config | None, steps: Steps) -> Database:
     if frames is not None:
         if how.sample is not None:
             raise InputError("sample is for files and databases: DataFrames are in memory already (pass df.head(n))")
-        return load_frames(frames, how.mentioned)
+        return load_frames(frames, how.mentioned, how.as_text)
     sample, method = how.sample, how.sample_method
     if how.quick:
         sample, method = sample or QUICK_ROWS, "random"
@@ -102,7 +102,7 @@ def _read(path, how: ReadHow, cfg: Config | None, steps: Steps) -> Database:
             max_rows=DEFAULT_MAX_ROWS if how.max_rows is None else how.max_rows,
             timeout=DEFAULT_TIMEOUT if how.timeout is None else how.timeout, progress=steps, ignore=ignore,
             sample_method=method, mentioned=how.mentioned))
-    db = load(path, ReadOptions(sample=sample, method=method, progress=steps, ignore=ignore, mentioned=how.mentioned))
+    db = load(path, ReadOptions(sample=sample, method=method, progress=steps, ignore=ignore, mentioned=how.mentioned, as_text=how.as_text))
     if any(t.sampled for t in db.tables):
         db.remote = FileSource(db)
     return db
@@ -134,25 +134,31 @@ def open_data(path, how: ReadHow, cfg: Config | None, step_names, *, progress=No
 
 
 def _find_structure(s: Session, min_score: float) -> None:
+    from .whole import Whole
+
     db, cfg = s.db, s.cfg
     if cfg:
         _ignore_tables(db, cfg)
+    mark_keys(db)
     s.steps.start("columns")
     profile_columns(db, include_values=s.include_values)
     s.pii = detect_pii(db)
     db.personal = set(s.pii)
     db.hidden = {k for k, f in s.pii.items() if f["kind"] == "secret" or s.mask_pii or not s.include_values}
+    for t in db.tables:
+        for c in t.columns:
+            if c.stored:
+                c.stored.hide = not s.include_values or (t.name, c.name) in db.hidden
     scrub_profiles(db)  # before anything shows a value
     for (tname, cname), flag in s.pii.items():
         db.table(tname).column(cname).personal_data = flag
     s.steps.start("links")
     s.keys = find_primary_keys(db)
-    remote = db.remote is not None
+    whole = Whole(db) if db.remote is not None else None
     s.links = find_links(db, s.keys, min_score=min_score, accept=cfg.accept if cfg else (),
-                         reject=cfg.reject if cfg else (), ignore_column=cfg.column_ignored if cfg else None,
-                         confirm=_server_confirm(db) if remote else None)
-    s.composite = find_composite_keys(db, s.keys, s.links)
-    s.links += composite_links(db, s.composite, min_score, confirm=_server_confirm_tuples(db) if remote else None)
+                         reject=cfg.reject if cfg else (), ignore_column=cfg.column_ignored if cfg else None, whole=whole)
+    s.composite = find_composite_keys(db, s.keys, s.links, whole)
+    s.links += composite_links(db, s.composite, min_score, whole)
     order = {x: i for i, x in enumerate(STATUSES)}
     s.links.sort(key=lambda l: (order[l.status], l.child_table, l.child_column, l.parent_table, l.parent_column))
     for t in db.tables:  # a table with a key of more than one column has a key after all
@@ -179,66 +185,6 @@ def _explain_link_tables(db: Database, links: list[Link], chosen: dict) -> None:
             parents = " and ".join(sorted({l.parent_table for l in refs}))
             t.warnings[t.warnings.index(NO_KEY_WARNING)] = (
                 f"{LINK_TABLE_PREFIX} between {parents}, but ({cols}) repeats in some rows.")
-
-
-def _server_confirm_tuples(db: Database):
-    """For composite link discovery: count a child's combinations in a sampled parent's key, on the server."""
-    from .composite import SEP, not_null, tuple_text
-    from .dbsource import LookupFailed
-
-    def confirm(child_table, child_cols, parent_table, parent_cols):
-        pt = db.table(parent_table)
-        if not db.remote.has_index_on(parent_table, parent_cols):
-            return None, (f"{parent_table} was read as a sample and has no index on ({', '.join(parent_cols)}), so "
-                          f"the match is from the sample only")
-        ct = db.table(child_table)
-        tuples = [r[0].split(SEP) for r in db.con.execute(
-            f"SELECT DISTINCT {tuple_text('t', child_cols)} FROM {ct.sql} t WHERE {not_null('t', child_cols)}"
-        ).fetchall()]
-        try:
-            found = len(db.remote.lookup_tuples(parent_table, parent_cols, tuples))
-        except LookupFailed as exc:
-            return None, f"checking {db.remote.where} failed ({exc}); the match is from the sample only"
-        return found, (f"checked {db.remote.where}: {found:,} of {n_of(len(tuples), 'combination')} are in {parent_table} "
-                       f"({parent_table} was read as a sample of {n_of(pt.sampled['rows_read'], 'row')})")
-
-    return confirm
-
-
-def _server_confirm(db: Database):
-    """For link discovery: count a child's values in a sampled parent's key, on the server (through an index)."""
-    from .dbsource import LookupFailed
-    from .health import child_values
-
-    cache: dict = {}
-
-    def confirm(child_table, child_col, parent_table, parent_col):
-        key = (child_table, child_col, parent_table, parent_col)
-        if key in cache:
-            return cache[key]
-        pt = db.table(parent_table)
-        if not db.remote.has_index(parent_table, parent_col):
-            # Asking would scan the whole table on the server: say so instead, and how to get an answer.
-            db.warnings.append(
-                f"{child_table}.{child_col} -> {parent_table}.{parent_col}: could not be checked on the server. "
-                f"{parent_table} was read as a sample and {parent_table}.{parent_col} has no index, so looking the "
-                f"values up would scan the whole table; the link is judged on the sample only. Use --full, or add an "
-                f"index on {parent_table}.{parent_col}.")
-            cache[key] = (None, f"{parent_table} was read as a sample and {parent_table}.{parent_col} has no index, "
-                                f"so the match is from the sample only")
-            return cache[key]
-        values = child_values(db, child_table, child_col, pt.column(parent_col))
-        try:
-            found = len(db.remote.lookup(parent_table, parent_col, values))
-        except LookupFailed as exc:
-            cache[key] = (None, f"checking {db.remote.where} failed ({exc}); the match is from the sample only")
-            return cache[key]
-        cache[key] = (found, f"checked {db.remote.where}: {found:,} of {n_of(len(values), 'different value')} are in "
-                             f"{parent_table}.{parent_col} ({parent_table} was read as a sample of "
-                             f"{n_of(pt.sampled['rows_read'], 'row')})")
-        return cache[key]
-
-    return confirm
 
 
 def _ignore_tables(db: Database, cfg) -> None:

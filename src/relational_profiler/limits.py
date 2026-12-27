@@ -24,8 +24,8 @@ from itertools import product
 
 from .loader import Column, InputError, Table, qi
 from .names import normalize
-from .sqltext import sql_dates, sql_name, sql_table
-from .util import json_value, n_of, percent, rnd
+from .sqltext import free_name, sql_dates, sql_name, sql_readable, sql_table
+from .util import example, json_value, n_of, percent, rnd
 
 DATE_KINDS = ("date", "timestamp")
 NUMERIC = ("integer", "decimal")
@@ -71,27 +71,28 @@ def find_period(t: Table) -> tuple[Column, Column] | None:
 
 
 def _periods_sql(t: Table, entity: list[str], a: Column, b: Column, shuffled: bool = False) -> str:
-    """One row per period with the one before it (of the same entity). shuffled: the entities dealt out at random."""
+    """One row per period with the one before it (of the same entity). shuffled: the entities dealt out at random. The columns of the
+    table are in it too, so the names given here begin with rp_."""
     typ = "DATE" if "date" in (a.kind, b.kind) else "TIMESTAMP"
     s, e = f"CAST({qi(a.name)} AS {typ})", f"CAST({qi(b.name)} AS {typ})"
-    ks = ", ".join(f"k{i}" for i in range(len(entity)))
-    sel = ", ".join(f"{qi(c)} AS k{i}" for i, c in enumerate(entity))
+    ks = ", ".join(f"rp_k{i}" for i in range(len(entity)))
+    sel = ", ".join(f"{qi(c)} AS rp_k{i}" for i, c in enumerate(entity))
     nn = " AND ".join(f"{qi(c)} IS NOT NULL" for c in entity)
-    base = (f"SELECT *, {s} AS s_, {e} AS e_, {sel} FROM {t.sql} WHERE {nn} AND {s} IS NOT NULL "
+    base = (f"SELECT *, {s} AS rp_s, {e} AS rp_e, {sel} FROM {t.sql} WHERE {nn} AND {s} IS NOT NULL "
             f"AND ({e} IS NULL OR {e} >= {s})")
     if shuffled:
-        base = (f"SELECT x.s_, x.e_, y.* FROM (SELECT s_, e_, row_number() OVER (ORDER BY s_, e_) AS n FROM ({base})) x "
-                f"JOIN (SELECT {ks}, row_number() OVER (ORDER BY hash(concat_ws('|', {ks}, r))) AS n FROM "
-                f"(SELECT {ks}, row_number() OVER (ORDER BY {ks}) AS r FROM ({base}))) y ON x.n = y.n")
-    return (f"SELECT *, lag(s_) OVER w AS ps_, lag(e_) OVER w AS pe_ FROM ({base}) "
-            f"WINDOW w AS (PARTITION BY {ks} ORDER BY s_, e_)")
+        base = (f"SELECT x.rp_s, x.rp_e, y.* FROM (SELECT rp_s, rp_e, row_number() OVER (ORDER BY rp_s, rp_e) AS rp_n FROM ({base})) x "
+                f"JOIN (SELECT {ks}, row_number() OVER (ORDER BY hash(concat_ws('|', {ks}, rp_r))) AS rp_n FROM "
+                f"(SELECT {ks}, row_number() OVER (ORDER BY {ks}) AS rp_r FROM ({base}))) y ON x.rp_n = y.rp_n")
+    return (f"SELECT *, lag(rp_s) OVER w AS rp_before_s, lag(rp_e) OVER w AS rp_before_e FROM ({base}) "
+            f"WINDOW w AS (PARTITION BY {ks} ORDER BY rp_s, rp_e)")
 
 
-OVERLAPS = "ps_ IS NOT NULL AND (pe_ IS NULL OR pe_ > s_)"
+OVERLAPS = "rp_before_s IS NOT NULL AND (rp_before_e IS NULL OR rp_before_e > rp_s)"
 
 
 def _overlaps(ctx, t: Table, entity: list[str], a: Column, b: Column, shuffled: bool = False) -> tuple[int, int]:
-    return ctx.db.con.execute(f"SELECT count(*) FILTER (WHERE ps_ IS NOT NULL), count(*) FILTER (WHERE {OVERLAPS}) "
+    return ctx.db.con.execute(f"SELECT count(*) FILTER (WHERE rp_before_s IS NOT NULL), count(*) FILTER (WHERE {OVERLAPS}) "
                               f"FROM ({_periods_sql(t, entity, a, b, shuffled)})").fetchall()[0]
 
 
@@ -117,8 +118,8 @@ def _splits(ctx, t: Table, entity: Column, a: Column, b: Column, others: list[Co
         inner = _periods_sql(t, [entity.name], a, b)
         ordinary, bad = ctx.db.con.execute(
             f"SELECT avg(CAST(v = pv AS INTEGER)) FILTER (WHERE NOT o), avg(CAST(v = pv AS INTEGER)) FILTER (WHERE o) "
-            f"FROM (SELECT {q} AS v, lag({q}) OVER (PARTITION BY k0 ORDER BY s_, e_) AS pv, ({OVERLAPS}) AS o, ps_ "
-            f"FROM ({inner})) WHERE ps_ IS NOT NULL").fetchall()[0]
+            f"FROM (SELECT {q} AS v, lag({q}) OVER (PARTITION BY rp_k0 ORDER BY rp_s, rp_e) AS pv, ({OVERLAPS}) AS o, rp_before_s "
+            f"FROM ({inner})) WHERE rp_before_s IS NOT NULL").fetchall()[0]
         if ordinary is not None and bad is not None and ordinary >= 0.7 and bad <= 0.5:
             return c
     return None
@@ -184,24 +185,24 @@ def period_rule(ctx, t: Table, entity: list[str], a: Column, b: Column, conf: st
     examples = []
     if over and ctx.values_ok(t.name, a.name, b.name):
         ok = [ctx.values_ok(t.name, c) for c in entity]
-        ks = ", ".join(f"k{i}" if good else "NULL" for i, good in enumerate(ok))
-        rows = ctx.db.con.execute(f"SELECT {ctx.key_expr(t)}, s_, e_, ps_, pe_, {ks} FROM "
-                                  f"({_periods_sql(t, entity, a, b)}) WHERE {OVERLAPS} ORDER BY s_ LIMIT {EXAMPLES}"
+        ks = ", ".join(f"rp_k{i}" if good else "NULL" for i, good in enumerate(ok))
+        rows = ctx.db.con.execute(f"SELECT {ctx.key_expr(t)}, rp_s, rp_e, rp_before_s, rp_before_e, {ks} FROM "
+                                  f"({_periods_sql(t, entity, a, b)}) WHERE {OVERLAPS} "
+                                  f"ORDER BY rp_s, {ctx.by_key(t, *(f'rp_k{i}' for i in range(len(entity))))} LIMIT {EXAMPLES}"
                                   ).fetchall()
-        examples = [{"key": json_value(r[0]), **{c: json_value(v) for c, v in zip(entity, r[5:])},
-                     a.name: json_value(r[1]), b.name: json_value(r[2]), "previous_start": json_value(r[3]),
-                     "previous_end": json_value(r[4])} for r in rows]
+        examples = [example(json_value(r[0]), {**{c: json_value(v) for c, v in zip(entity, r[5:])}, a.name: json_value(r[1]), b.name: json_value(r[2])},
+                            previous_start=json_value(r[3]), previous_end=json_value(r[4])) for r in rows]
     st, (sa, sb) = sql_table(t.name), sql_dates(a, b) or (None, None)
-    part = ", ".join(sql_name(c) for c in entity)
+    part, start, end = ", ".join(sql_name(c) for c in entity), free_name("previous_start", t), free_name("previous_end", t)
     sql = "\n".join([
         "SELECT * FROM (",
-        f"  SELECT t.*, LAG({sa}) OVER w AS previous_start, LAG({sb}) OVER w AS previous_end",
+        f"  SELECT t.*, LAG({sa}) OVER w AS {start}, LAG({sb}) OVER w AS {end}",
         f"  FROM {st} t",
         f"  WHERE {' AND '.join(f'{sql_name(c)} IS NOT NULL' for c in entity)} AND {sa} IS NOT NULL "
         f"AND ({sb} IS NULL OR {sb} >= {sa})",
         f"  WINDOW w AS (PARTITION BY {part} ORDER BY {sa}, {sb})",
         ") p",
-        f"WHERE previous_start IS NOT NULL AND (previous_end IS NULL OR previous_end > {sa})",
+        f"WHERE {start} IS NOT NULL AND ({end} IS NULL OR {end} > {sa})",
         f"ORDER BY {part}, {sa};"]) if sa else None
     summary = (f"{n_of(over, 'row')} of {n:,} ({percent(over / n)}) {'starts' if over == 1 else 'start'} before the previous "
                f"period with the same {who} has ended" if over
@@ -301,10 +302,11 @@ def _limit_rule(ctx, t: Table, c: Column, tops: list, both_signs: bool, conf: st
     examples = []
     if exc and ctx.values_ok(t.name, *cols):
         rows = ctx.db.con.execute(f"SELECT {ctx.key_expr(t)}, {', '.join(qi(x) for x in cols)} FROM {t.sql} WHERE "
-                                  f"{judged} AND {above} ORDER BY {qi(c.name)} DESC LIMIT {EXAMPLES}").fetchall()
-        examples = [{"key": json_value(r[0]), **{x: rnd(v, 6) if isinstance(v, float) else json_value(v)
-                                                 for x, v in zip(cols, r[1:])}} for r in rows]
+                                  f"{judged} AND {above} ORDER BY {qi(c.name)} DESC, "
+                                  f"{ctx.by_key(t, *map(qi, cols[1:]))} LIMIT {EXAMPLES}").fetchall()
+        examples = [example(json_value(r[0]), {x: rnd(v, 6) if isinstance(v, float) else json_value(v) for x, v in zip(cols, r[1:])}) for r in rows]
     judged, above = _limit_cond(c, tops, both_signs, sql_name)
+    judged += sql_readable(*(x for x in t.columns if x.name in cols))
     sql = f"SELECT *\nFROM {sql_table(t.name)}\nWHERE {judged}\n  AND {above}\nORDER BY {sql_name(c.name)} DESC;"
     summary = (f"{n_of(exc, 'row')} of {n:,} ({percent(exc / n)}) {'has' if exc == 1 else 'have'} {c.name} above {_or(tops)}"
                if exc else f"holds in all {n_of(n, 'row')}")
@@ -340,9 +342,7 @@ def _column(ctx, where: str, table: str, column: str, kinds: tuple, what: str) -
     t = ctx.db.find_table(table)
     if t is None:
         raise InputError(f"{where}: no table named '{table}'. Tables: {', '.join(x.name for x in ctx.db.tables)}")
-    c = next((c for c in t.columns if c.name.lower() == column.lower()), None)
-    if c is None:
-        raise InputError(f"{where}: table {t.name} has no column '{column}'")
+    c = t.find_column(column, where)
     if kinds and (c.kind not in kinds or c.is_text):
         raise InputError(f"{where}: {t.name}.{c.name} does not hold {what} (it is {c.type})")
     return t, c

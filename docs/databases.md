@@ -31,6 +31,9 @@ Built to be safe on staging and production:
 - **Big tables are not read by surprise.** Before reading, each table's size is taken from the database's own
   statistics and shown. If a table is estimated above 5,000,000 rows (`--max-rows N`), the run stops and asks for
   `--sample N` (read at most N rows of each table) or `--full`. Rows are read in batches, never all at once.
+- **As of one moment.** PostgreSQL, MySQL, MariaDB and Oracle show every table as it was when the run started, so an
+  order that arrives meanwhile does not look like an order without a customer. On a PostgreSQL standby, on SQL Server and with
+  MyISAM tables, each table is read as it is at that moment.
 - **The password never appears** in the terminal, the report, the JSON or the Markdown: URLs are shown as
   `postgresql://reader:***@db.example.org:5432/shop`. Give the URL with `--url-env NAME` so it does not end up
   in your shell history.
@@ -52,10 +55,12 @@ A [links file](links-file.md) is used with a database URL only when named with `
 - `--sample-method random`: still cheap, never a full read. PostgreSQL, SQL Server and Oracle pick random pages
   of the table (`TABLESAMPLE` or `SAMPLE BLOCK`, sized to about N rows, then cut to N), so rows that sit together on disk
   come together. On MySQL and
-  MariaDB, random ranges of a whole-number primary key are read through its index; a table without such a key falls
-  back to the first N rows, and the report says so. The same tables give the same sample on every run.
+  MariaDB, random ranges of a whole-number primary key are read through its index. The same tables give the same sample
+  on every run. Where nothing can be picked at random (a MySQL table without such a key, a foreign table in PostgreSQL, a table
+  with only a few pages), the first N rows are read, and the report says so.
 
-The report says, for every table, whether it was read in full or as a sample, and how.
+The report says, for every table, whether it was read in full or as a sample, and how. This does not depend on the
+server's statistics, which can be old or missing: one row more than N is asked for, and that shows whether there are more.
 
 `--quick` is a [first look](large-files.md#a-quick-look) with at most 100,000 random rows of each table and fewer checks.
 
@@ -66,6 +71,9 @@ nothing. Instead, the child's different values are looked up in the parent key o
 through the key's index, in the same session and with the same time limit. An orphan found this way is certain. When the
 child table was sampled too, the count is for the rows read ("3 rows in the first 2,000 rows read of events"), with
 an estimate for the whole table. The same lookup confirms possible links, so sampling does not hide links.
+
+Whether a column is a key at all is asked in the same way. A branch number that is different in every row that was read, but not in the whole
+table, is no key, and nothing is linked to it.
 
 ### Links that cannot be checked
 
@@ -79,6 +87,16 @@ If the parent key has no index, the lookup would scan the whole table, so it is 
 
 The lookup on the server compares text the way the server does: on MySQL, MariaDB and SQL Server usually ignoring case,
 and often trailing spaces.
+
+## Values that need care
+
+- **Days without an end**: PostgreSQL's `infinity` is read as `9999-12-31`, and `-infinity` as `0001-01-01`, so an open end date is later than every
+  other day. Days before the year 1 or after 9999 are read as empty, with a note that says how many there are.
+- **`0000-00-00`** in MySQL and MariaDB, and days such as `2024-02-00`, are read as empty, with a note.
+- **NaN** is read as empty. Infinite numbers are reported, and left out of averages and charts.
+- Your own [conditions](checks.md#options-for-every-check) can use `'infinity'` and `'0000-00-00'` as your database does.
+- PostgreSQL's `money` is read as text, because the settings of the server decide how it is written. In a PostgreSQL database without an
+  encoding (`SQL_ASCII`), text is read as UTF-8, and as Windows-1252 where it is not.
 
 ## SQL Server
 
@@ -101,7 +119,7 @@ and often trailing spaces.
 
 - Works without an Oracle client. The name after the slash is the service name; `?sid=NAME` for an old-style SID,
   `?protocol=tcps` for an encrypted connection.
-- All tables are read as they were at the start of the run, and readers never hold up writers in Oracle. On a busy
+- Readers never hold up writers in Oracle. On a busy
   database a very long read can end with "snapshot too old"; that table is then listed as skipped.
 - When a table has no statistics, its rows are counted first, but no further than `--max-rows`.
 - Names are shown as Oracle stores them, so usually in capitals. The time limit applies to each answer of the server and

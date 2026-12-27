@@ -38,6 +38,8 @@ DOC_SLUGS = {
     "rules": "rules",
     "duplicates": "duplicates",
     "checks": "checks",
+    "values": "values",
+    "keys": "keys",
     "explore": "explore",
     "docs": "docs",
 }
@@ -56,6 +58,10 @@ FINDING_DOCS = {
     "duplicates": "duplicates",
     "check": "checks",
     "check_warning": "checks",
+    "values": "values",
+    "lines": "values",
+    "repeated_key": "keys",
+    "declared_key_broken": "keys",
 }
 
 TINY_DATASET_ROWS = 100  # fewer rows than this in all tables together: a tiny dataset (small lookup tables are normal)

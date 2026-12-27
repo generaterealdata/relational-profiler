@@ -31,6 +31,11 @@ def key_origin(t: dict) -> str | None:
     return None
 
 
+def key_found(t: dict) -> str:
+    """Where a key that nothing declares was found."""
+    return "found in the rows that were read" if t.get("sample") else "found in the data"
+
+
 def link_columns(l: dict, side: str) -> list[str]:
     return l[side].get("columns") or [l[side]["column"]]
 
@@ -65,7 +70,7 @@ def dbml(data: dict) -> str:
         key = key_columns(t)
         note = f"{n_of(t['rows'], 'row')}" + (f" (from {t['source']})" if t.get("source") else "")
         if key and key_origin(t) == "inferred":
-            note += "; the key was found in the data, not declared"
+            note += f"; the key was {key_found(t)}, not declared"
         out.append(f"Table {_dn(t['name'])} [note: {_dnote(note)}] {{")
         for c in t["columns"]:
             settings = []
@@ -176,7 +181,7 @@ def data_dictionary(data: dict) -> str:
         out += [f"## {_md(t['name'])}", ""]
         facts = [f"{n_of(t['rows'], 'row')}", f"from {_md(t['source'])}"]
         if key:
-            facts.append(f"key: {_md(', '.join(key))}" + (" (found in the data)" if key_origin(t) == "inferred"
+            facts.append(f"key: {_md(', '.join(key))}" + (f" ({key_found(t)})" if key_origin(t) == "inferred"
                                                          else " (declared)"))
         else:
             facts.append("no key found")

@@ -11,15 +11,14 @@ import traceback
 from importlib import resources
 from pathlib import Path
 
-from .util import how_read, is_personal, n_of, not_run, orphans_clean, personal_notice
-from . import __version__, explore, write_docs
+from .util import group_keys, how_read, is_personal, n_of, not_run, orphans_clean, percent, personal_notice, problems_first
+from . import __version__, compare, explore, write_all, write_docs
 from .brand import BRAND, CLI_URL, tips
 from .keys import DEFAULT_MIN_SCORE
 from .loader import InputError
 from .dbsource import EXAMPLE_URLS, forget_secrets, is_url, parse_url, redact, url_from_env
 from .health import NO_ROWS
-from .result import (FAIL_ON_CHOICES, FAIL_ON_KINDS, Profile, parse_growth_limit, profile,
-                     refuse_quick)
+from .result import FAIL_ON_CHOICES, Profile, not_looked_for, parse_growth_limit, profile, refuse_quick
 from .progress import make_bar
 from .session import QUICK_ROWS
 from .totals import DEFAULT_TOLERANCE
@@ -31,8 +30,8 @@ def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="relational-profiler",
         description="Understand a whole database, not one table. profile finds problems, explore shows charts and "
-                    "statistics, docs writes documentation, compare shows what changed. Describes data; never generates "
-                    "it. Nothing is sent anywhere.",
+                    "statistics, docs writes documentation, all makes these three in one go, compare shows what changed. "
+                    "Describes data; never generates it. Nothing is sent anywhere.",
     )
     p.add_argument("--version", action="version", version=f"relational-profiler {__version__}")
     sub = p.add_subparsers(dest="command", metavar="COMMAND")
@@ -41,7 +40,7 @@ def _parser() -> argparse.ArgumentParser:
                         usage="relational-profiler profile DATA [options]",
                         description="Use this when you want to know what is wrong with your data: it finds the keys and "
                                     "links between tables, then rows that point to nothing, totals that do not add up, "
-                                    "broken rules and personal data. " + INPUTS)
+                                    "values that look wrong, broken rules and personal data. " + INPUTS)
     _data(pr)
     pr.add_argument("--out", metavar="FILE.html", help="write the report (default report.html when no output is named)")
     pr.add_argument("--open", action="store_true", help=OPEN)
@@ -67,6 +66,12 @@ def _parser() -> argparse.ArgumentParser:
     ad.add_argument("--orphans-out", metavar="FOLDER",
                     help="write one CSV file per link with orphans into FOLDER, holding the full offending rows, personal data "
                          "included (files of the same name are replaced; other files are left alone)")
+    ad.add_argument("--rows-out", metavar="FOLDER",
+                    help="write the rows behind each finding into FOLDER as CSV files, personal data included unless --mask-pii is given, "
+                         "with a list of all findings (findings.csv)")
+    ad.add_argument("--save-checks", metavar="FILE.yml",
+                    help="write what holds in the data today (links, totals, date orders, keys, columns that are never empty, lists of "
+                         "codes) as a links file, to check newer data with --config FILE.yml")
     ad.add_argument("--mmd", metavar="FILE.mmd", help="write the diagram of the tables as Mermaid text")
     ad.add_argument("--dbml", metavar="FILE.dbml", help="write the tables, keys and links as DBML (dbdiagram.io)")
     ad.add_argument("--dictionary", metavar="FILE.md", help="write a Markdown data dictionary (one section per table, one row "
@@ -74,7 +79,8 @@ def _parser() -> argparse.ArgumentParser:
     ad.add_argument("--min-score", type=float, default=None, metavar="S",
                     help=f"lowest score (0..1) for a link found in the data to count (default {DEFAULT_MIN_SCORE})")
     ad.add_argument("--total", action="append", default=[], metavar="PARENT.COL=CHILD.COL",
-                    help="add a totals check, e.g. orders.total=order_items.line_total (repeatable)")
+                    help="add a totals check, e.g. orders.total=order_items.line_total, \"orders.total = order_items.quantity x price\" "
+                         "or \"customers.order_count = count(orders)\" (repeatable)")
     ad.add_argument("--where", action="append", default=[], metavar='"TABLE: CONDITION"',
                     help="row filter for the totals check, a DuckDB SQL condition, e.g. "
                          "\"orders: status <> 'cancelled'\" (repeatable, one per table)")
@@ -88,6 +94,8 @@ def _parser() -> argparse.ArgumentParser:
                     help="do not look for the same person or company entered more than once")
     ad.add_argument("--no-rules", action="store_true",
                     help="do not look for rules inside the data (one column deciding another, computed columns, ...)")
+    ad.add_argument("--no-value-checks", action="store_true",
+                    help="do not look for values and rows that look wrong (placeholders, broken letters, two spellings, ...)")
 
     ex = sub.add_parser("explore", help="see the data: charts and statistics",
                         usage="relational-profiler explore DATA [options]",
@@ -121,21 +129,39 @@ def _parser() -> argparse.ArgumentParser:
     _reading(dc)
     _advanced(dc)
 
-    cp = sub.add_parser("compare", help="see what changed between two runs",
-                        usage="relational-profiler compare OLD.json NEW.json [options]",
-                        description="Use this when you want to know what changed since an earlier run: new, fixed and grown "
-                                    "problems; tables, columns, keys and links added, removed or changed. Takes two files "
-                                    "written with profile --json, and writes a page (changes.html by default).")
-    cp.add_argument("before", help="the JSON file of the earlier run (written with profile --json)")
-    cp.add_argument("after", help="the JSON file of the later run")
+    al = sub.add_parser("all", help="all three in one go, as pages that are linked with each other",
+                        usage="relational-profiler all DATA [options]",
+                        description="Use this when you want everything: it reads the data once and writes the problems "
+                                    "(report.html), the charts (explore.html) and the documentation (docs/index.html) into one "
+                                    "folder. Run it again later, and one more page (changes.html) says what changed since the "
+                                    "last time. " + INPUTS)
+    _data(al)
+    al.add_argument("--out-dir", metavar="FOLDER", default="relational-profiler-pages",
+                    help="the folder to write (default relational-profiler-pages)")
+    al.add_argument("--open", action="store_true", help=OPEN)
+    _values(al)
+    _reading(al)
+    _advanced(al)
+
+    cp = sub.add_parser("compare", help="see what changed between two copies of the data, or two runs",
+                        usage="relational-profiler compare OLD NEW [options]",
+                        description="Use this when you want to know what changed: rows that are new, gone or changed; problems that are "
+                                    "new, fixed or have grown; tables, columns, keys and links. OLD and NEW are two states of the "
+                                    "data (each a folder, a file, a database URL, or env:NAME for a URL in an environment variable), "
+                                    "or JSON files written with profile --json, which hold no rows. Writes a page (changes.html by default).")
+    cp.add_argument("before", metavar="OLD", help="the older data (a folder, a file, a database URL or env:NAME), or the JSON file of an earlier run")
+    cp.add_argument("after", metavar="NEW", help="the newer data, or the JSON file of a later run")
     cp.add_argument("--out", metavar="FILE.html", help="write the page (default changes.html when no output is named)")
     cp.add_argument("--open", action="store_true", help=OPEN)
     cp.add_argument("--json", metavar="FILE.json", help="write the changes as JSON")
     cp.add_argument("--markdown", metavar="FILE.md", help="write a Markdown summary ('-' for stdout)")
     cp.add_argument("--fail-on", action="append", default=[], metavar="WHAT",
-                    help=f"exit with code 1 when the later run has new problems of these kinds: "
-                         f"{', '.join(FAIL_ON_CHOICES)}")
+                    help=f"exit with code 1 when there are new problems of these kinds: {', '.join(FAIL_ON_CHOICES)}; or rows: when any row is "
+                         f"new, gone or changed")
+    _values(cp)
     cp.add_argument("-q", "--quiet", action="store_true", help="print only failures and errors")
+    _links_file(cp.add_argument_group("advanced"))
+    _databases(cp, "tables estimated above N rows need --full (default 5,000,000)")
 
     dm = sub.add_parser("demo", help="try all of it on a small demo dataset",
                         description="Use this to see every output before you try your own data: it runs profile, explore and docs "
@@ -186,39 +212,46 @@ def _advanced(pr):
     ad.add_argument("--name", metavar="TEXT",
                     help="the title (default: the folder or file name; for a folder named csv, data, "
                          "export, output, ... the name of the folder above it)")
-    cf = ad.add_mutually_exclusive_group()
-    cf.add_argument("--config", metavar="FILE.yml",
-                    help="the links file (links that you know are right or wrong, totals checks, filters, what to ignore); by "
-                         "default relational-profiler.yml beside the data is used when there is one")
-    cf.add_argument("--no-config", action="store_true", help="do not use a links file, even if one is there")
+    _links_file(ad)
     ad.add_argument("--no-tips", action="store_true",
                     help="leave the tips out of the pages and the terminal (the credit line stays)")
     ad.add_argument("--sample-method", choices=("first", "random"), default="first",
                     help="with --sample: first (default) reads the first N rows, usually the oldest; random reads "
                          "random rows (files), random pages (PostgreSQL, SQL Server, Oracle) or random ranges of a "
                          "whole-number primary key (MySQL, MariaDB)")
+    _databases(pr, "tables estimated above N rows need --sample or --full (default 5,000,000)")
+    return ad
+
+
+def _links_file(ad) -> None:
+    cf = ad.add_mutually_exclusive_group()
+    cf.add_argument("--config", metavar="FILE.yml",
+                    help="the links file (links that you know are right or wrong, totals checks, filters, what to ignore); by "
+                         "default relational-profiler.yml beside the data is used when there is one")
+    cf.add_argument("--no-config", action="store_true", help="do not use a links file, even if one is there")
+
+
+def _databases(pr, max_rows: str) -> None:
     db = pr.add_argument_group("advanced, for databases (they are only read, never written to)")
     db.add_argument("--schema", action="append", default=[], metavar="NAME",
                     help="the schema (on MySQL: the database) to read; repeatable or comma-separated "
                          "(default: every schema of your own, no system schemas)")
     db.add_argument("--full", action="store_true",
                     help="read every table in full, also the ones above --max-rows")
-    db.add_argument("--max-rows", type=int, metavar="N",
-                    help="tables estimated above N rows need --sample or --full (default 5,000,000)")
+    db.add_argument("--max-rows", type=int, metavar="N", help=max_rows)
     db.add_argument("--timeout", type=float, metavar="SECONDS",
                     help="time limit for each statement on the server (default 60)")
-    return ad
 
 
-def _fail_on(values: list[str]) -> list[str]:
+def _fail_on(values: list[str], choices=FAIL_ON_CHOICES) -> list[str]:
     out = []
     for v in values:
         for part in v.split(","):
             part = part.strip().lower()
             if part and part not in out:
-                if part not in FAIL_ON_CHOICES:
+                if part not in choices:
                     raise InputError(f"--fail-on: unknown condition '{part}'. Choose from: "
-                                     f"{', '.join(FAIL_ON_CHOICES)}")
+                                     f"{', '.join(choices)}")
                 out.append(part)
     return out
 
@@ -233,6 +266,11 @@ def _verdict(s: dict) -> str:
     """The first line: `5 problems, 5 things to check`."""
     problems = n_of(s["problems"], "problem") if s["problems"] else "No problems found"
     return f"{problems}, {n_of(s['warnings'], 'thing') if s['warnings'] else 'nothing'} to check"
+
+
+def _more(items: list, shown: int) -> list[str]:
+    """The last line of a list that is cut off."""
+    return [f"  ... and {len(items) - shown:,} more"] * (len(items) > shown)
 
 
 def _console_summary(p: Profile) -> list[str]:
@@ -263,14 +301,13 @@ def _console_summary(p: Profile) -> list[str]:
                      f"link{'s' if len(bad) != 1 else ''}")
         for l in bad[:15]:
             o = l["health"]["orphans"]
-            share = f"{o['share'] * 100:.1f}%" if o["share"] is not None else "-"
+            share = percent(o["share"])
             line = f"  {l['id']}: {o['rows']:,} {'row' if o['rows'] == 1 else 'rows'} ({share})"
             if o.get("rows_by_key"):
                 keys = ", ".join(str(r["key"]) for r in o["rows_by_key"][:5])
                 line += f"; {l['child']['table']}.{o['child_key']} {keys}{', ...' if o['rows'] > 5 else ''}"
             lines.append(line)
-        if len(bad) > 15:
-            lines.append(f"  ... and {len(bad) - 15} more")
+        lines += _more(bad, 15)
     else:
         nothing = no_rows and len(no_rows) == len(p.accepted_links)
         state = orphans_clean(d, bool(no_rows or s.get("links_not_checked")))
@@ -287,41 +324,48 @@ def _console_summary(p: Profile) -> list[str]:
             lines.append(f"  {l['id']}: not checked ({o['not_checked_reason']})")
             if o.get("suggested_index"):
                 lines.append(f"    suggested index (never run by this tool): {o['suggested_index']}")
+        lines += _more(unchecked, 15)
     own = d.get("checks") or []
     if own:
         n = s["checks"]
         lines.append(f"Your checks: {n['pass']} passed, {n['fail']} failed, {n['warn']} to look at"
                      + (f", {n['not_checked']} not checked" if n["not_checked"] else ""))
-        for r in [r for r in own if r["status"] != "pass"][:15]:
-            lines.append(f"  {r['status'].replace('_', ' ')}: {r['id']}: {r['summary']}")
+        others = [r for r in own if r["status"] != "pass"]
+        lines += [f"  {r['status'].replace('_', ' ')}: {r['id']}: {r['summary']}" for r in others[:15]] + _more(others, 15)
     if d["totals"] and "totals" not in skipped:
         lines.append(f"Totals: {n_of(len(d['totals']), 'check')}, "
                      f"{s['totals_with_mismatches']} with gaps")
-        for r in d["totals"][:10]:
+        shown, more = problems_first(d["totals"], "mismatches", 10)
+        for r in shown:
             lines.append(f"  {r['id']}: {r['summary']}")
             for x in r.get("explanations") or []:
                 lines.append(f"    - {x['message']}" + (f" (try {x['suggestion']})" if x["suggestion"] else ""))
+        lines += [f"  ... and {more:,} more"] * bool(more)
     dates = d.get("date_checks") or []
     if dates and "dates" not in skipped:
-        bad_dates = [r for r in dates if r["violations"]]
-        lines.append(f"Dates: {n_of(len(dates), 'check')}, "
-                     f"{len(bad_dates)} out of order")
-        for r in bad_dates[:10]:
-            lines.append(f"  {r['id']}: {r['summary']}")
+        bad_dates = [r for r in dates if r["violations"] and not r.get("likely_meaning_differs")]
+        meaning = sum(1 for r in dates if r.get("likely_meaning_differs"))
+        lines.append(f"Dates: {n_of(len(dates), 'check')}, {len(bad_dates):,} out of order"
+                     + (f"; in {n_of(meaning, 'more pair')} one of the dates probably means something else" if meaning else ""))
+        lines += [f"  {r['id']}: {r['summary']}" for r in bad_dates[:10]] + _more(bad_dates, 10)
     broken = [r for r in d.get("rules") or [] if r["exceptions"] and r["kind"] not in ("copied_column", "code_list")]
     if d.get("rules") is not None and "rules" not in skipped:
         lines.append(f"Rules in the data: {s.get('rules', 0)} found, {len(broken)} with exceptions")
-        for r in broken[:10]:
-            lines.append(f"  {r['id']} ({r['confidence']}): {r['summary']}")
+        lines += [f"  {r['id']} ({r['confidence']}): {r['summary']}" for r in broken[:10]] + _more(broken, 10)
+    odd = [f for f in d["findings"] if f["kind"] in ("values", "repeated_key")]
+    if odd or "values" not in skipped and d["settings"].get("auto_values"):
+        lines.append(f"Values: {n_of(len(odd), 'finding')}" if odd else "Values: none that look wrong")
+        lines += [f"  {f['message']}" for f in odd[:15]] + _more(odd, 15)
     dups = [r for r in d.get("duplicates") or [] if r["confidence"] == "high"]
     if dups:
         lines.append(f"Possible duplicates: {n_of(sum(r['duplicate_rows'] for r in dups), 'extra row')} in "
                      f"{n_of(len(dups), 'table')}")
         for r in dups[:10]:
-            keys = "; ".join(", ".join(str(k) for k in g["keys"]) for g in r["groups"][:5] if g["keys"])
+            keys = "; ".join(group_keys(g) for g in r["groups"][:5] if g["keys"])
             lines.append(f"  {r['table']}: {r['summary']}" + (f": keys {keys}" if keys else ""))
             for g in [g for g in r["groups"] if g["values"]][:5]:
                 lines.append("    " + "; ".join(", ".join(str(v) for v in row.values() if v is not None) for row in g["values"]))
+        lines += _more(dups, 10)
     personal = [(t["name"], c) for t in d["tables"] for c in t["columns"] if is_personal(c)]
     if personal:
         lines.append(f"Personal data: {n_of(len(personal), 'column')}"
@@ -330,13 +374,14 @@ def _console_summary(p: Profile) -> list[str]:
             f = c["personal_data"]
             lines.append(f"  {table}.{c['name']}: {f['label']} ({f['confidence']}"
                          + (", test data)" if f["test_data"] else ")"))
+        lines += _more(personal, 15)
     secrets = [f"{t['name']}.{c['name']}" for t in d["tables"] for c in t["columns"] if c["values_hidden"] == "secret"]
     if secrets:
         lines.append(f"Passwords or keys: {', '.join(secrets[:15])}{', ...' if len(secrets) > 15 else ''} (values never shown)")
     if d["cycles"]:
         lines.append(f"Cycles: {len(d['cycles'])}")
     if d["skipped"]:
-        lines.append(f"Skipped: {', '.join(x['file'] for x in d['skipped'][:10])}")
+        lines.append(f"Skipped: {', '.join(x['file'] for x in d['skipped'][:10])}" + (f" and {len(d['skipped']) - 10:,} more" if len(d["skipped"]) > 10 else ""))
     if d.get("baseline"):
         lines += _baseline_lines(d["baseline"])
     return [_verdict(s), "", *lines]
@@ -404,12 +449,19 @@ def _write_outputs(p: Profile, out, json_path, mmd, markdown, dbml=None, diction
     return written
 
 
+def _personal_rows(a, folder, columns: list[str]) -> None:
+    if columns and not a.quiet:
+        print(f"relational-profiler: note: the files in {folder} hold full rows, with personal data in "
+              f"{_listed(columns)}. Keep them out of shared places.", file=sys.stderr)
+
+
 def cmd_profile(a) -> int:
     fail_on = _fail_on(a.fail_on)
     out = a.out
     if a.print_only:
         wanted = [o for o, v in (("--out", a.out), ("--json", a.json), ("--markdown", a.markdown), ("--mmd", a.mmd), ("--dbml", a.dbml),
-                                 ("--dictionary", a.dictionary), ("--orphans-out", a.orphans_out), ("--open", a.open)) if v]
+                                 ("--dictionary", a.dictionary), ("--orphans-out", a.orphans_out), ("--rows-out", a.rows_out), ("--save-checks", a.save_checks),
+                                 ("--open", a.open)) if v]
         if wanted:
             raise InputError(f"--print-only writes no file, so it cannot be used with {', '.join(wanted)}. Leave one of them out")
     elif a.open or not (a.out or a.json or a.mmd or a.markdown or a.dbml or a.dictionary):
@@ -428,17 +480,26 @@ def cmd_profile(a) -> int:
     p = profile(source, min_score=a.min_score, totals=a.total, where=a.where, tolerance=a.tolerance,
                 tolerance_pct=a.tolerance_pct, auto_totals=False if a.no_auto_totals else None,
                 auto_rules=False if a.no_rules else None, quick=a.quick,
-                auto_duplicates=False if a.no_duplicates else None,
-                include_values=not a.no_values, mask_pii=a.mask_pii, orphans_out=a.orphans_out, **how)
-    cmp = p.apply_baseline(baseline, fail_on or FAIL_ON_CHOICES, a.fail_on_growth) if baseline else None
+                auto_duplicates=False if a.no_duplicates else None, auto_values=False if a.no_value_checks else None,
+                include_values=not a.no_values, mask_pii=a.mask_pii, orphans_out=a.orphans_out, rows_out=a.rows_out,
+                save_checks=a.save_checks, **how)
+    cmp = p.apply_baseline(baseline, fail_on or [c for c in FAIL_ON_CHOICES if c not in not_looked_for(baseline.data)],
+                           a.fail_on_growth) if baseline else None
     written = _write_outputs(p, out, a.json, a.mmd, a.markdown, a.dbml, a.dictionary)
     _say(quiet, *_console_summary(p))
     if a.orphans_out:
         _say(quiet, f"Orphan rows: {n_of(len(p.orphan_files), 'file')} in "
                     f"{a.orphans_out}" + (" (no orphans, nothing written)" if not p.orphan_files else ""))
-        if p.orphan_files_personal and not a.quiet:
-            print(f"relational-profiler: note: the files in {a.orphans_out} hold full rows, with personal data in "
-                  f"{_listed(p.orphan_files_personal)}. Keep them out of shared places.", file=sys.stderr)
+        _personal_rows(a, a.orphans_out, p.orphan_files_personal)
+    if r := p.saved_rows:
+        _say(quiet, f"Rows: {n_of(len(r['files']), 'file')} in {r['path']}, one per finding; findings.csv there lists all "
+                    f"{n_of(len(p.data['findings']), 'finding')}" + (f" ({r['failed']} could not be listed: it says why)" if r["failed"] else ""))
+        _personal_rows(a, a.rows_out, r["personal"])
+    if p.saved_checks:
+        c = p.saved_checks
+        held = [n_of(c[k], noun) for k, noun in (("links", "link"), ("totals", "total"), ("dates", "date order"), ("rules", "rule"), ("checks", "check")) if c[k]]
+        _say(quiet, f"What holds today is saved in {c['path']}: {', '.join(held) or 'nothing that is sure'}",
+             f"  To check newer data with it: --config {c['path']} --fail-on orphans,totals,dates,checks")
     if written:
         _say(quiet, "Wrote " + ", ".join(written))
     if a.print_only:
@@ -493,6 +554,24 @@ def cmd_docs(a) -> int:
     return EXIT_OK
 
 
+def cmd_all(a) -> int:
+    from .diff import in_short
+
+    source, how = _input(a)
+    x = write_all(source, a.out_dir, include_values=not a.no_values, mask_pii=a.mask_pii, **how)
+    _say(a.quiet, *_console_summary(x.report), "", *_the_pages(x))
+    if x.changes:
+        _say(a.quiet, f"What changed since last time: {x.folder / 'changes.html'}", f"  {in_short(x.changes.data)}")
+    _say(a.quiet, "", *_closing(x.report.data, shown=x.report.data["summary"]["personal_data_shown"], see=_open_page(x.files[0], a.open)))
+    return EXIT_OK
+
+
+def _the_pages(x) -> list[str]:
+    return [f"What is wrong with the data:  {x.files[0]}",
+            f"What the data looks like:     {x.files[1]}",
+            f"Documentation of the tables:  {x.docs.index}"]
+
+
 def _docs_summary(x) -> list[str]:
     s, links, texts = x.data["summary"], x.data["summary"]["links"], x.descriptions
     lines = [f"relational-profiler {__version__}: {x.data['source']['name']}: {n_of(s['tables'], 'table')}, "
@@ -520,18 +599,37 @@ def _input(a) -> tuple[str, dict]:
     """What to read, and the options that profile(), explore() and write_docs() share."""
     source = _source(a)
     how = dict(sample=a.sample, sample_method=a.sample_method, config=False if a.no_config else a.config, name=a.name,
-               tips=not a.no_tips, progress=None if a.quiet else make_bar() or
-               (lambda line: print(redact(line), file=sys.stderr, flush=True)))
+               tips=not a.no_tips, progress=_progress(a.quiet))
     if is_url(source):
         parse_url(source)  # learns the password, so nothing printed from here on can show it
         if a.path and _has_password(source):
-            print("relational-profiler: note: the password is part of the command line, so it stays in your "
-                  "shell history; --url-env NAME reads the URL from an environment variable instead.",
-                  file=sys.stderr)
+            _in_the_history("--url-env NAME reads the URL from an environment variable instead")
         how.update(schema=a.schema or None, full=a.full, max_rows=a.max_rows, timeout=a.timeout)
     elif a.schema or a.full or a.max_rows is not None or a.timeout is not None:
         raise InputError("--schema, --full, --max-rows and --timeout are for databases (a URL)")
     return source, how
+
+
+def _progress(quiet: bool):
+    return None if quiet else make_bar() or (lambda line: print(redact(line), file=sys.stderr, flush=True))
+
+
+def _in_the_history(instead: str) -> None:
+    print(f"relational-profiler: note: the password is part of the command line, so it stays in your shell history; {instead}.",
+          file=sys.stderr)
+
+
+def _side(text: str) -> str:
+    """OLD or NEW of compare: a path, a URL, or env:NAME for a URL in an environment variable."""
+    if not text.lower().startswith("env:"):
+        if is_url(text) and _has_password(text):
+            _in_the_history("env:NAME in its place reads the URL from an environment variable")
+        return text
+    url = url_from_env(text[4:])
+    if not is_url(url):
+        raise InputError(f"{text}: the variable does not hold a database URL (such as {EXAMPLE_URLS})")
+    parse_url(url)  # learns the password
+    return url
 
 
 def _source(a) -> str:
@@ -577,68 +675,60 @@ def demo_path() -> Path:
 
 
 def cmd_compare(a) -> int:
-    import json
+    from .diff import about_the_runs, in_short, rows_in_words, value_in_words
 
-    from .diff import counts, diff_reports, markdown, page
-
-    fail_on = _fail_on(a.fail_on)
-    need = "compare needs two JSON files written with profile --json"
-    before, after = _read_report(a.before, need), _read_report(a.after, need)
-    changes = diff_reports(before.data, after.data)
-    out = a.out if (a.out or a.json or a.markdown) and not (a.open and not a.out) else "changes.html"
-    written = []
-    if out:
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_text(page(changes), encoding="utf-8", newline="\n")
-        written.append(out)
-    if a.json:
-        Path(a.json).write_text(json.dumps(changes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        written.append(a.json)
-    if a.markdown == "-":
-        sys.stdout.write(markdown(changes))
-    elif a.markdown:
-        Path(a.markdown).write_text(markdown(changes), encoding="utf-8", newline="\n")
-        written.append(a.markdown)
-    k = counts(changes)
+    fail_on = _fail_on(a.fail_on, (*FAIL_ON_CHOICES, "rows"))
+    before, after = _side(a.before), _side(a.after)
     quiet = a.quiet or a.markdown == "-"
-    _say(quiet, f"What changed: {n_of(k['new_problems'], 'new problem')}, {k['fixed_problems']} fixed, "
-                f"{k['grown_problems']} grown; {n_of(k['tables_added'], 'table')} added, {k['tables_removed']} removed; "
-                f"{n_of(k['columns_changed'], 'column change')}; {n_of(k['links_added'], 'link')} added, "
-                f"{k['links_removed']} removed, {k['links_changed']} changed")
+    try:
+        x = compare(before, after, include_values=not a.no_values, mask_pii=a.mask_pii, config=False if a.no_config else a.config, schema=a.schema or None,
+                    full=a.full, max_rows=a.max_rows, timeout=a.timeout, progress=_progress(quiet), _always=fail_on)
+    except InputError as exc:
+        raise InputError(str(exc).replace("Add --sample N to read the first N rows of each table, or --full", "Add --full")) from None  # half of the rows cannot be compared
+    failures = x.failures(fail_on) if fail_on else []  # a wrong choice is said before anything is written
+    out = a.out if (a.out or a.json or a.markdown) and not (a.open and not a.out) else "changes.html"
+    written = [str(x.write_html(out))] if out else []
+    if a.json:
+        written.append(str(x.write_json(a.json)))
+    if a.markdown == "-":
+        sys.stdout.write(redact(x.markdown()))
+    elif a.markdown:
+        written.append(str(x.write_markdown(a.markdown)))
+    c = x.data
+    _say(quiet, *(f"{line}." for line in about_the_runs(c)), f"What changed: {in_short(c)}")
+    if c["rows"] is not None:
+        _say(quiet, "Rows:", *(f"  {line}" for line in rows_in_words(c)))
+    if c["values"]:
+        _say(quiet, "What the columns hold:", *(f"  {v['table']}.{v['column']}: {value_in_words(v)}" for v in c["values"][:15]),
+             *([f"  ... and {len(c['values']) - 15} more"] if len(c["values"]) > 15 else []))
     if written:
         _say(quiet, "Wrote " + ", ".join(written))
-    _say(quiet, *_closing(see=_open_page(out, a.open) if out else ""))
-    if fail_on:
-        kinds = {kk for c in fail_on for kk in FAIL_ON_KINDS[c]}
-        new = [x for x in changes["problems"]["new"] if x["issue"].split(":", 1)[0] in kinds]
-        if new:
-            print(f"FAILED (--fail-on {','.join(fail_on)}, new since {a.before}):", file=sys.stderr)
-            for x in new[:50]:
-                print(redact(f"  {x['message']}"), file=sys.stderr)
-            return EXIT_FAIL
+    _say(quiet, *_closing(shown=c["personal_data_shown"], see=_open_page(out, a.open) if out else ""))
+    if failures:
+        print(redact(f"FAILED (--fail-on {','.join(fail_on)}, compared with {a.before}):"), file=sys.stderr)
+        for line in failures[:50]:
+            print(redact(f"  {line}"), file=sys.stderr)
+        if len(failures) > 50:
+            print(f"  ... and {len(failures) - 50} more", file=sys.stderr)
+        return EXIT_FAIL
     return EXIT_OK
 
 
 def cmd_demo(a) -> int:
     data = demo_path()
     out_dir = Path(a.out_dir)
-    p = profile(data)  # its relational-profiler.yml accepts sales_rep_id and filters cancelled orders
-    written = _write_outputs(p, out_dir / "report.html", out_dir / "report.json", out_dir / "erd.mmd",
-                             out_dir / "summary.md", out_dir / "erd.dbml", out_dir / "dictionary.md")
-    explored = explore(data).write_html(out_dir / "explore.html")
     texts = out_dir / "docs" / "descriptions.yml"
     if not texts.exists():  # the demo's own descriptions, unless someone tried out writing their own
         texts.parent.mkdir(parents=True, exist_ok=True)
         texts.write_bytes((data / "descriptions.yml").read_bytes())
-    docs = write_docs(data, out_dir / "docs", include_values=True)
+    x = write_all(data, out_dir, compare=False)  # its relational-profiler.yml accepts sales_rep_id and filters cancelled orders
+    p = x.report
+    written = [str(x.files[0]), str(x.files[-1]), *_write_outputs(p, None, None, out_dir / "erd.mmd", out_dir / "summary.md", out_dir / "erd.dbml",
+                                                                  out_dir / "dictionary.md")]
     _say(a.quiet, *_console_summary(p))
-    _say(a.quiet, "Wrote " + ", ".join(written),
-         "",
-         f"What is wrong with the data:  {out_dir / 'report.html'}",
-         f"What the data looks like:     {explored}",
-         f"Documentation of the tables:  {docs.index}",
-         "",
-         "The same as commands:",
+    _say(a.quiet, "Wrote " + ", ".join(written), "", *_the_pages(x), "",
+         "The same as one command, and as three:",
+         f'  relational-profiler all "{data}"',
          f'  relational-profiler profile "{data}" --out report.html --json report.json',
          f'  relational-profiler explore "{data}" --out explore.html',
          f'  relational-profiler docs "{data}" --out-dir database-docs --with-values',
@@ -661,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return EXIT_INPUT
     try:
-        return {"profile": cmd_profile, "explore": cmd_explore, "docs": cmd_docs, "compare": cmd_compare,
+        return {"profile": cmd_profile, "explore": cmd_explore, "docs": cmd_docs, "all": cmd_all, "compare": cmd_compare,
                 "demo": cmd_demo}[a.command](a)
     except InputError as exc:
         print(redact(f"relational-profiler: error: {exc}"), file=sys.stderr)

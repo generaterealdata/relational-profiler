@@ -24,7 +24,7 @@ def after(folder):
     # with an orphan; 30 customers instead of 20
     write_csv(folder, "customers", ["customer_id", "name", "segment"], [[str(i), f"N{i}", "retail"] for i in range(1, 31)])
     write_csv(folder, "orders", ["order_id", "customer_id", "total"],
-              [[str(i), str(i % 20 + 1), "abc" if i == 5 else "5.00"] for i in range(1, 41)])
+              [[str(i), str(i % 20 + 1), "abc" if i % 5 == 0 else "5.00"] for i in range(1, 41)])
     write_csv(folder, "payments", ["payment_id", "order_id"], [[str(i), "777" if i == 2 else str(i)] for i in range(1, 11)])
     return folder
 
@@ -89,8 +89,7 @@ def test_baseline_run_has_a_what_changed_section(tmp_path):
 def test_what_compare_needs(tmp_path, capsys):
     a, _ = runs(tmp_path)
     (tmp_path / "x.json").write_text("[]", encoding="utf-8")
-    for bad, why in ((tmp_path / "v1", "is a folder"), (tmp_path / "none.json", "There is no file"), (tmp_path / "x.json", "is not one"),
-                     (tmp_path / "v1" / "orders.csv", "is not one")):
-        assert main(["compare", str(a), str(bad)]) == 2
-        err = capsys.readouterr().err
-        assert "compare needs two JSON files written with profile --json" in err and why in err
+    for bad, why in ((tmp_path / "none.json", "There is no file"), (tmp_path / "x.json", "is not a report written with profile --json")):
+        assert main(["compare", str(a), str(bad), "--out", str(tmp_path / "c.html")]) == 2
+        assert why in capsys.readouterr().err
+    assert main(["compare", str(a), str(tmp_path / "v1"), "--out", str(tmp_path / "c.html"), "-q"]) == 0  # a report and the data

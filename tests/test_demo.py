@@ -70,6 +70,15 @@ def test_planted_duplicate(demo):
     assert [f["table"] for f in demo["findings"] if f["kind"] == "duplicates"] == ["customers"]
 
 
+def test_planted_values(demo):
+    found = {x["id"]: x for x in demo["value_checks"]}
+    assert set(found) == {"customers.signup_date placeholder dates", "products.category spellings", "products.name broken letters"}
+    assert all(x["confidence"] == "high" and x["exceptions"] == 1 for x in found.values())
+    assert found["customers.signup_date placeholder dates"]["examples"] == [{"key": "47", "signup_date": "1900-01-01"}]
+    assert "'D\u00e9cor brush 27'" in found["products.name broken letters"]["summary"]
+    assert sum(1 for f in demo["findings"] if f["kind"] == "values") == 3 and demo["summary"]["value_checks"] == 3
+
+
 def test_leading_zeros_stay_text(demo):
     cols = {(t["name"], c["name"]): c for t in demo["tables"] for c in t["columns"]}
     assert cols[("products", "sku")]["storage"] == "VARCHAR"

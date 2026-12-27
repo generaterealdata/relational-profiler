@@ -12,7 +12,7 @@ import decimal
 import json
 import re
 import time
-import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -22,9 +22,12 @@ BATCH = 10_000  # rows fetched at a time
 LOOKUP_BATCH = 1_000  # values per lookup query on the server
 TUPLE_BATCH = 500  # combinations per lookup query
 PG_SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
+CHAR = 18  # the number of PostgreSQL's type "char": one byte, in its own tables
 MYSQL_SYSTEM_SCHEMAS = ("mysql", "sys", "information_schema", "performance_schema")
-FIRST_ROWS = "first rows"  # how a random sample's note starts when the first rows had to be taken after all
+FIRST_ROWS = "first rows"  # how the note starts when a random sample was asked for, and the first rows had to be taken
+TOO_SMALL = f"{FIRST_ROWS}: the table is too small to pick random pages from"
 INT_TYPES = ("int", "serial", "integer", "smallint", "bigint", "tinyint", "mediumint")
+IDLE_LIMIT = 600_000  # milliseconds after which PostgreSQL ends a session that asks nothing: this computer may be asleep
 
 
 class ColumnDef(NamedTuple):
@@ -74,8 +77,9 @@ def cell(v) -> str:
         s = repr(v)
     elif isinstance(v, decimal.Decimal):
         s = format(v, "f")  # never 1E+2
-    elif isinstance(v, (uuid.UUID, _dt.timedelta)):
-        s = str(v)
+    elif isinstance(v, _dt.timedelta):  # the TIME of MySQL, from -838:59:59 to 838:59:59; Python would write -1 day, 23:00:00
+        minutes, seconds = divmod(abs(v), _dt.timedelta(minutes=1))
+        s = f"{'-' * (v < _dt.timedelta(0))}{minutes // 60:02d}:{minutes % 60:02d}:{seconds.seconds:02d}" + (f".{seconds.microseconds:06d}" if seconds.microseconds else "")
     elif isinstance(v, (dict, list, tuple)):
         s = json.dumps(v, default=str, ensure_ascii=False)
     else:
@@ -109,6 +113,11 @@ def _is_date(v: str) -> bool:
         return False
 
 
+def again(names: str, twice: bool) -> str:
+    """The end of a lookup (Server.find) for what is in more than one row."""
+    return f" GROUP BY {names} HAVING COUNT(*) > 1" if twice else ""
+
+
 def matched(tuples: list[tuple], hits: list[tuple], loose: list[bool]) -> set[tuple]:
     """The input tuples among the rows a server returned. In a loose column the server found a value even when it is
     written with other capitals or trailing spaces."""
@@ -125,10 +134,10 @@ _NOT_READING = re.compile(r"\b(INTO|INSERT|UPDATE|DELETE|MERGE|EXEC|EXECUTE|CALL
 
 
 def only_select(sql: str) -> str:
-    """The statement, if it is one SELECT and nothing else; every statement for a server without read-only sessions
-    goes through here."""
+    """The statement, if it is one SELECT (WITH ... SELECT is one) and nothing else; every statement for a server without read-only
+    sessions goes through here."""
     bare = _QUOTED.sub(" ", sql)
-    if not re.match(r"\s*SELECT\b", bare, re.I) or _NOT_READING.search(bare):
+    if not re.match(r"\s*(SELECT|WITH\b.*\bSELECT)\b", bare, re.I | re.S) or _NOT_READING.search(bare):
         raise AssertionError(f"relational-profiler only sends SELECT statements, not: {bare[:80]}")
     return sql
 
@@ -144,6 +153,7 @@ class Server:
     database: str | None = None
     default_schema: str | None = None
     notes: tuple = ()  # what the report should say about how the data was read
+    alive = "SELECT 1"
 
     def ident(self, name: str) -> str:
         return '"' + name.replace('"', '""') + '"'
@@ -173,15 +183,25 @@ class Server:
         raise NotImplementedError
 
     def random_sample(self, rel: Rel, n: int, pk: str | None):
-        """(batches, note): about n random rows, without reading the whole table. pk: a whole-number primary key."""
+        """(batches, note): about n random rows, without reading the whole table; batches is None when it has to be the first rows, and
+        the note says why. pk: a whole-number primary key. Without rel.estimate nobody knows how large the table is."""
+        raise NotImplementedError
+
+    def days_as_text(self, rel: Rel) -> bool:
+        """The driver has no Python value for one of the days in a table: from now on they come as text. False when there is no such way, or it was
+        tried already."""
+        return False
+
+    def query(self, sql: str, most: int):
+        """A SELECT of the report: the names of its columns, then its rows one by one; more than `most` need not come."""
         raise NotImplementedError
 
     def index_columns(self, rel: Rel) -> list[list[str]]:
         """The columns of each index, in order."""
         raise NotImplementedError
 
-    def find(self, rel: Rel, columns: list[str], tuples: list[tuple]) -> set[tuple]:
-        """The tuples (of text) that are in rel(columns), looked up through an index."""
+    def find(self, rel: Rel, columns: list[str], tuples: list[tuple], twice: bool = False) -> set[tuple]:
+        """The tuples (of text) that are in rel(columns), or in it more than once, looked up through an index."""
         raise NotImplementedError
 
     def index_suggestion(self, rel: Rel, columns: list[str]) -> str:
@@ -190,29 +210,61 @@ class Server:
         name = re.sub(r"[^A-Za-z0-9_]", "_", f"idx_{rel.name}_{'_'.join(columns)}")[:64]
         return f"CREATE INDEX {self.ident(name)} ON {self.full_name(rel)} ({', '.join(map(self.ident, columns))});"
 
-    def recover(self) -> None:
-        """After a failed statement, make the session usable again."""
-        self.con.rollback()
+    def _connect(self) -> None:
+        """Open self.con, a session that only reads and gives every statement a time limit."""
+        raise NotImplementedError
 
-    def close(self) -> None:
+    def _begin(self) -> None:
+        """Start the read-only transaction, where the driver does not do it."""
+
+    def recover(self) -> None:
+        """After a failed statement: make the session usable again, or open a new one when the server has ended it."""
         try:
             self.con.rollback()
-        finally:
-            self.con.close()
+            self._begin()
+        except self.errors:
+            self._connect()
 
-    def _paged_sample(self, rel: Rel, n: int, clause: str, lowest: float = 0.0, hint: str = ""):
-        """The clause (with {}: a percentage) that picks random pages, so only those pages are read. The percentage is
-        sized with a count over the same pages, and raised when too few rows come back."""
-        pct = max(lowest, min(100.0, 100.0 * n / max(rel.estimate or 0, n) * 1.5))
-        for _ in range(5):
+    def awake(self) -> None:
+        """Before a question after a pause: the server, or something on the way to it, may have ended a session that was idle while the data was
+        looked at."""
+        try:
+            self.one(self.alive)
+        except self.errors:
+            self._connect()
+
+    def close(self) -> None:
+        """Never fails: the session may be gone already."""
+        for end in (self.con.rollback, self.con.close):
+            try:
+                end()
+            except self.errors:
+                pass
+
+    def _paged_sample(self, rel: Rel, n: int, clause: str, lowest: float = 0.0, hint: str = "") -> tuple[str, float] | None:
+        """The clause (with {}: a percentage) that picks random pages, so only those pages are read, and the percentage. It is sized with
+        a count over the same pages: raised when too few rows come back, and lowered when there are far more, because only the first of
+        them would be read. None: the table has too few pages, or hardly more rows than the sample."""
+        share = n / rel.estimate if (rel.estimate or 0) > n else None
+        pct = max(lowest, min(150 * share, 50 + 50 * share)) if share else 1.0
+        enough = None
+        for _ in range(6):
             if pct >= 100:
-                return "", 100.0
+                break
             asked = f"SELECT {hint}COUNT(*) FROM {self.full_name(rel)} {clause.format(repr(pct))}{' t' if hint else ''}"
             got = int(self.one(asked)[0])  # Oracle gives a Decimal
             if got >= n:
+                enough = pct
+                if got <= 4 * n:
+                    break
+                pct = max(lowest, pct * 1.5 * n / got)
+            elif enough:
                 break
-            pct = min(100.0, pct * max(2.0, 1.3 * n / max(got, 1)))
-        return clause.format(repr(pct)), pct
+            else:
+                higher = pct * (max(2.0, 1.3 * n / got) if got else 4.0)
+                pct = 95.0 if pct < 90 and higher > 95 else higher
+        pct = enough or pct
+        return None if pct >= 100 else (clause.format(repr(pct)), pct)
 
 
 def within(batches, seconds: float):
@@ -222,6 +274,15 @@ def within(batches, seconds: float):
         yield batch
         if time.monotonic() > end:
             raise TimeUp(f"reading took longer than the time limit of {seconds:g} seconds (--timeout)")
+
+
+def with_names(ask, sql: str, seconds: float):
+    """Server.query for a driver whose rows come in batches. ask: gives the batches, and fills in the names of the columns."""
+    names: list[str] = []
+    for i, batch in enumerate(within(ask(sql, names), seconds)):
+        if not i:
+            yield names
+        yield from batch
 
 
 def driver(module: str, what: str, extra: str):
@@ -240,15 +301,65 @@ class Postgres(Server):
         kw = dict(host=u.host, port=u.port or 5432, user=u.user, password=u.password, dbname=u.database,
                   connect_timeout=15, application_name="relational-profiler",
                   options=f"-c default_transaction_read_only=on -c statement_timeout={ms} "
-                          f"-c lock_timeout={min(ms, 10000)} -c TimeZone=UTC -c idle_in_transaction_session_timeout={ms * 2}")
+                          f"-c lock_timeout={min(ms, 10000)} -c TimeZone=UTC -c DateStyle=ISO "
+                          f"-c idle_in_transaction_session_timeout={max(ms * 2, IDLE_LIMIT)}")
         if "sslmode" in u.options:
             kw["sslmode"] = u.options["sslmode"]
-        psycopg = driver("psycopg", "PostgreSQL", "postgres")
-        self.errors = (psycopg.Error,)
-        self.con = psycopg.connect(**{k: v for k, v in kw.items() if v is not None}, autocommit=False)
-        self.con.read_only = True  # BEGIN READ ONLY
+        self._how = {k: v for k, v in kw.items() if v is not None}
+        self.psycopg = driver("psycopg", "PostgreSQL", "postgres")
+        self.errors = (self.psycopg.Error,)
+        self._connect()
         self.server = "PostgreSQL " + self.one("SHOW server_version")[0]
         self.database, self.default_schema = self.one("SELECT current_database(), current_schema()")
+
+    def _connect(self) -> None:
+        self.con = self.psycopg.connect(**self._how, autocommit=False)
+        self.con.read_only = True  # BEGIN READ ONLY
+        self._read_as_text()
+        if not self._standby():
+            self.con.isolation_level = self.psycopg.IsolationLevel.REPEATABLE_READ
+
+    def _read_as_text(self) -> None:
+        """Days, times and ranges as the server writes them: it knows more of them than Python (infinity, 44 BC, 24:00). And CHAR(n) without the
+        blanks that fill it up."""
+        kinds = self.con.adapters
+        self.no_encoding = self.con.info.encoding == "ascii"  # SQL_ASCII: the database does not know it, and psycopg would give bytes
+        codec = "utf-8" if self.no_encoding else self.con.info.encoding
+
+        class AsWritten(self.psycopg.adapt.Loader):
+            def load(self, data):
+                return bytes(data).decode(codec, "rp-1252")  # loader.py: a letter that is not in this encoding is read as Windows-1252
+
+        class InUtc(AsWritten):
+            def load(self, data):
+                return super().load(data).removesuffix("+00")
+
+        class Filled(AsWritten):
+            def load(self, data):
+                return super().load(data).rstrip(" ")
+
+        ranges = [f"{kind}{form}" for kind in ("int4", "int8", "num", "date", "ts", "tstz") for form in ("range", "multirange")]
+        texts = ["text", "varchar", "name", CHAR, "json", "jsonb", 0] if self.no_encoding else []  # 0: every type that psycopg does not know
+        for name in ["date", "time", "timetz", "timestamp", "interval", *ranges, *texts]:
+            kinds.register_loader(name, AsWritten)
+        kinds.register_loader("timestamptz", InUtc)
+        kinds.register_loader("bpchar", Filled)
+
+    def _said(self, sql: str) -> str | bytes:
+        return sql.encode() if self.no_encoding else sql
+
+    def all(self, sql, args=None) -> list[tuple]:
+        return super().all(self._said(sql), args)
+
+    def _standby(self) -> bool:
+        """Every table is read as it was at the start of the run, so an order that arrives meanwhile is not an order without a customer. Not on a
+        standby: it could not follow its primary for so long, or would stop us."""
+        try:
+            return bool(self.one("SELECT pg_is_in_recovery()")[0])
+        except self.errors:  # a database that only talks like PostgreSQL
+            return True
+        finally:
+            self.con.rollback()
 
     def relations(self, schemas):
         rows = self.all("""
@@ -299,7 +410,7 @@ class Postgres(Server):
         q = query or f"SELECT * FROM {self.full_name(rel)}" + (f" LIMIT {int(limit)}" if limit else "")
         with self.con.cursor() as cur:
             batch = []
-            for row in cur.stream(q):  # rows arrive one by one; nothing is held on the server
+            for row in cur.stream(self._said(q)):  # rows arrive one by one; nothing is held on the server
                 batch.append(row)
                 if len(batch) >= BATCH:
                     yield batch
@@ -307,10 +418,28 @@ class Postgres(Server):
             if batch:
                 yield batch
 
+    def query(self, sql: str, most: int):
+        if self.con.info.transaction_status == self.psycopg.pq.TransactionStatus.ACTIVE:
+            self.con.close()  # psycopg 3.1 stays busy with an answer that was not read to its end
+            self._connect()
+        with self.con.cursor() as cur, closing(cur.stream(self._said(sql))) as rows:
+            for n, row in enumerate(rows):
+                if not n:
+                    yield [d.name for d in cur.description]
+                yield row
+
     def random_sample(self, rel: Rel, n: int, pk: str | None):
-        clause, pct = self._paged_sample(rel, n, "TABLESAMPLE SYSTEM ({}) REPEATABLE (42)")
-        q = f"SELECT * FROM {self.full_name(rel)} {clause} LIMIT {int(n)}"
-        return self.stream(rel, n, q), f"TABLESAMPLE SYSTEM ({pct:.3g}%): random pages of the table"
+        try:
+            pages = self._paged_sample(rel, n, "TABLESAMPLE SYSTEM ({}) REPEATABLE (42)")
+        except self.errors as exc:
+            if exc.sqlstate == "57014":  # out of time, not a table that cannot be sampled
+                raise
+            self.recover()
+            return None, f"{FIRST_ROWS}: PostgreSQL cannot pick random pages of this table"
+        if pages is None:
+            return None, TOO_SMALL
+        q = f"SELECT * FROM {self.full_name(rel)} {pages[0]} LIMIT {int(n)}"
+        return self.stream(rel, n, q), f"TABLESAMPLE SYSTEM ({pages[1]:.3g}%): random pages of the table"
 
     def index_columns(self, rel: Rel) -> list[list[str]]:
         rows = self.all("SELECT i.indkey::int2[] FROM pg_index i WHERE i.indrelid = to_regclass(%s)",
@@ -319,24 +448,24 @@ class Postgres(Server):
                               "AND attnum > 0", (self.full_name(rel),)))
         return [[names.get(n) for n in r[0]] for r in rows]
 
-    def find(self, rel: Rel, columns: list[str], tuples: list[tuple]) -> set[tuple]:
+    def find(self, rel: Rel, columns: list[str], tuples: list[tuple], twice: bool = False) -> set[tuple]:
         defs = [rel.column(c) for c in columns]
         names, hits = ", ".join(map(self.ident, columns)), []
         if len(columns) == 1:
             values = castable([t[0] for t in tuples], defs[0].type)
             q = (f"SELECT DISTINCT {names} FROM {self.full_name(rel)} "
-                 f"WHERE {names} = ANY(CAST(%s AS {defs[0].type}[]))")
+                 f"WHERE {names} = ANY(CAST(%s AS {defs[0].type}[])){again(names, twice)}")
             for i in range(0, len(values), LOOKUP_BATCH):
                 hits += self.all(q, (values[i:i + LOOKUP_BATCH],))
         else:
-            hits = _find_in(self, rel, names, defs, tuples)
+            hits = _find_in(self, rel, names, defs, tuples, twice)
         return matched(tuples, hits, [d.loose for d in defs])
 
     def index_suggestion(self, rel: Rel, columns: list[str]) -> str:
         return f"CREATE INDEX ON {self.full_name(rel)} ({', '.join(map(self.ident, columns))});"
 
 
-def _find_in(server: Server, rel: Rel, names: str, defs: list[ColumnDef], tuples: list[tuple]) -> list[tuple]:
+def _find_in(server: Server, rel: Rel, names: str, defs: list[ColumnDef], tuples: list[tuple], twice: bool) -> list[tuple]:
     """The rows whose (names) are among the tuples, with a list of row values; 500 at a time."""
     clean = []
     for t in tuples:
@@ -348,7 +477,7 @@ def _find_in(server: Server, rel: Rel, names: str, defs: list[ColumnDef], tuples
     for i in range(0, len(clean), TUPLE_BATCH):
         part = clean[i:i + TUPLE_BATCH]
         hits += server.all(f"SELECT DISTINCT {names} FROM {server.full_name(rel)} WHERE ({names}) IN "
-                           f"({', '.join([one] * len(part))})", [v for t in part for v in t])
+                           f"({', '.join([one] * len(part))}){again(names, twice)}", [v for t in part for v in t])
     return hits
 
 
@@ -361,23 +490,31 @@ class MySQL(Server):
                   program_name="relational-profiler")
         if u.options.get("ssl") in ("true", "1", "required"):
             kw["ssl"] = {}
-        pymysql = driver("pymysql", "MySQL / MariaDB", "mysql")
+        self._how, self.seconds = {k: v for k, v in kw.items() if v is not None}, opts.timeout
+        self.database = self.default_schema = u.database
+        self.pymysql = driver("pymysql", "MySQL / MariaDB", "mysql")
         from pymysql.cursors import SSCursor
 
-        self.errors = (pymysql.Error,)
-        self.con = pymysql.connect(**{k: v for k, v in kw.items() if v is not None})
-        self.SS = SSCursor
+        self.errors, self.SS = (self.pymysql.Error,), SSCursor
+        self._connect()
+
+    def _connect(self) -> None:
+        self.con = self.pymysql.connect(**self._how)
         version = self.one("SELECT VERSION()")[0]
         self.mariadb = "mariadb" in version.lower()
         self.server = ("MariaDB " if self.mariadb else "MySQL ") + version.split("-")[0]
         if self.mariadb:
-            self.exec(f"SET SESSION max_statement_time = {float(opts.timeout)}")
+            self.exec(f"SET SESSION max_statement_time = {float(self.seconds)}")
         else:
-            self.exec(f"SET SESSION max_execution_time = {int(opts.timeout * 1000)}")
-        self.exec("SET SESSION TRANSACTION READ ONLY")
+            self.exec(f"SET SESSION max_execution_time = {int(self.seconds * 1000)}")
+        # so that a condition with '0000-00-00' runs, too
+        self.exec("SET SESSION sql_mode = REPLACE(REPLACE(@@SESSION.sql_mode, 'NO_ZERO_IN_DATE', ''), 'NO_ZERO_DATE', '')")
+        self.exec("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")  # every table as of one moment
         self.con.autocommit(False)
+        self._begin()
+
+    def _begin(self) -> None:
         self.exec("START TRANSACTION READ ONLY")
-        self.database = self.default_schema = u.database
 
     def exec(self, sql, args=None):
         with self.con.cursor() as cur:
@@ -451,11 +588,21 @@ class MySQL(Server):
         finally:
             cur.close()
 
+    def query(self, sql: str, most: int):
+        self.exec(f"SET SESSION sql_select_limit = {int(most)}")  # closing a cursor early would read everything that is left
+        try:
+            with self.con.cursor(self.SS) as cur:
+                cur.execute(sql)
+                yield [d[0] for d in cur.description]
+                yield from cur
+        finally:
+            self.exec("SET SESSION sql_select_limit = DEFAULT")
+
     def random_sample(self, rel: Rel, n: int, pk: str | None):
         """Random ranges of a whole-number primary key, each found through the key's index. Without such a key: the
         first n rows, and the note says so."""
         if pk is None:
-            return self.stream(rel, n), f"{FIRST_ROWS}: the table has no whole-number primary key to pick random ranges from"
+            return None, f"{FIRST_ROWS}: the table has no whole-number primary key to pick random ranges from"
         return self._ranges(rel, n, pk), f"random ranges of {pk}"
 
     def _ranges(self, rel: Rel, n: int, pk: str):
@@ -491,7 +638,7 @@ class MySQL(Server):
             groups.setdefault(name, []).append(col)
         return list(groups.values())
 
-    def find(self, rel: Rel, columns: list[str], tuples: list[tuple]) -> set[tuple]:
+    def find(self, rel: Rel, columns: list[str], tuples: list[tuple], twice: bool = False) -> set[tuple]:
         defs = [rel.column(c) for c in columns]
         names = ", ".join(map(self.ident, columns))
         if len(columns) == 1:
@@ -499,11 +646,7 @@ class MySQL(Server):
             for i in range(0, len(values), LOOKUP_BATCH):
                 part = values[i:i + LOOKUP_BATCH]
                 hits += self.all(f"SELECT DISTINCT {names} FROM {self.full_name(rel)} WHERE {names} IN "
-                                 f"({', '.join(['%s'] * len(part))})", part)
+                                 f"({', '.join(['%s'] * len(part))}){again(names, twice)}", part)
         else:
-            hits = _find_in(self, rel, names, defs, tuples)
+            hits = _find_in(self, rel, names, defs, tuples, twice)
         return matched(tuples, hits, [d.loose for d in defs])
-
-    def recover(self) -> None:
-        self.con.rollback()
-        self.exec("START TRANSACTION READ ONLY")

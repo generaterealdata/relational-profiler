@@ -9,6 +9,17 @@ import pytest
 
 from relational_profiler import profile
 
+from conftest import table_statements
+from test_odd_sources import blank_shop, check_blanks
+from test_parts import PART_READ, archive_shop, check_parts
+from test_relations import check_relations, relation_shop
+from test_total_forms import check_totals, totals_shop
+from test_values import check_odd_values, odd_tables
+
+# (the tables, whether their first column is a key, what must be found and listed)
+COUNTED = {"values": (odd_tables, False, check_odd_values), "relations": (relation_shop, True, check_relations), "totals": (totals_shop, True, check_totals),
+           "parts": (archive_shop, True, check_parts), "blanks": (blank_shop, True, check_blanks)}
+
 CONFIG = """
 dates:
   - orders.shipped_on >= orders.ordered_at
@@ -129,6 +140,25 @@ def test_the_sql_lists_the_counted_rows_in_sqlite(tmp_path, date_config, time, m
         con.execute(s)
     con.commit()
     check_counts(profile(path, config=date_config), lambda sql: con.execute(sql).fetchall())
+    con.close()
+
+
+@pytest.mark.parametrize("what", list(COUNTED))
+@pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
+def test_the_sql_of_every_check_lists_the_counted_rows(tmp_path, engine, what):
+    tables, keys, check = COUNTED[what]
+    path = tmp_path / f"shop.{engine}"
+    con = duckdb.connect(str(path)) if engine == "duckdb" else sqlite3.connect(path)
+    for s in table_statements(tables(), {int: "INTEGER", float: "DECIMAL(14, 4)", str: "VARCHAR(200)", dt.date: "DATE"}, keys=keys):
+        con.execute(s)
+    con.commit()
+    con.close()
+    p, sampled = profile(path), profile(path, sample=PART_READ) if what == "parts" else None
+    con = duckdb.connect(str(path), read_only=True) if engine == "duckdb" else sqlite3.connect(path)
+    check(p, lambda sql: con.execute(sql).fetchall())
+    if sampled:
+        assert sum(t["sample"] is not None for t in sampled.data["tables"]) == 2
+        check(sampled, lambda sql: con.execute(sql).fetchall())
     con.close()
 
 

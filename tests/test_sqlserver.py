@@ -7,9 +7,11 @@ database is new and read by a user that may only SELECT.
 
 from __future__ import annotations
 
+import datetime as dt
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 
 import jsonschema
 import pytest
@@ -17,16 +19,24 @@ import pytest
 from relational_profiler import profile
 from relational_profiler.dbsource import DbOptions, open_server, parse_url
 from relational_profiler.loader import InputError
+from relational_profiler.sqltext import RESERVED_MORE
 
 import test_sampling
-from test_databases import (PASSWORD, _check_shop, _reader_url, admin_url, check_documentation_and_charts,
+from test_databases import (PASSWORD, _check_shop, _reader_url, admin_url, check_documentation_and_charts, check_lost_session,
                             check_password_never_shown, check_text_dates, no_server, text_date_tables)
+from conftest import table_statements
+from test_compare_data import check_moved, moved_tables
+from test_odd_sources import check_named, check_text_numbers, known_words, named_checks, named_table, refused, text_number_checks, text_numbers
+from test_parts import PART_READ, archive_shop
 from test_result import schema
-from test_sql_rows import check_counts, mixed_date_tables
-from test_sampling import (test_composite_orphans_found_when_the_parent_is_sampled,  # noqa: F401 - run here too
+from test_rows_out import few_rows, with_files
+from test_sql_rows import COUNTED, check_counts, mixed_date_tables
+from test_sampling import (test_a_column_that_is_a_key_only_in_the_sample, test_blank_keys_below_a_sampled_parent,  # noqa: F401 - run here too
+                           test_composite_orphans_found_when_the_parent_is_sampled,
                            test_orphans_found_when_the_parent_is_sampled, test_orphans_out_with_a_sampled_parent,
                            test_parent_key_without_an_index_is_not_scanned, test_random_sample,
                            test_report_names_the_sample_method)
+from test_text_numbers import bad_number_tables, check_bad_number
 
 SHOP = ["CREATE SCHEMA shop", "CREATE SCHEMA archive", """
 CREATE TABLE shop.customers (customer_id int CONSTRAINT pk_c PRIMARY KEY, name nvarchar(50) NOT NULL, zip varchar(10), vip bit,
@@ -83,6 +93,19 @@ UPDATE price SET amount = 7 WHERE price_id = 1;
 """]
 
 
+TYPES = {int: "int", float: "decimal(14, 4)", str: "nvarchar(200)", dt.date: "date"}
+
+
+def asking(con):
+    """What runs a query and gives its rows."""
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    return run
+
+
 class Admin:
     """The admin login of the test server: makes databases with a reader each, and drops them again."""
 
@@ -117,6 +140,16 @@ class Admin:
                  f"GRANT VIEW DEFINITION TO {user}")
         con.close()
         return {"url": _reader_url(self.url, "sqlserver", user, db), "db": db, "user": user}
+
+    @contextmanager
+    def tables(self, statements):
+        """A database with these tables: its address for the reader, and what runs SQL in it."""
+        db = self.database(statements)
+        con = self.connect(db["db"])
+        try:
+            yield db["url"], asking(con)
+        finally:
+            con.close()
 
     def drop(self, db: str, user: str) -> None:
         self.run(self.con, f"ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", f"DROP DATABASE {db}",
@@ -167,10 +200,14 @@ def big_database(admin):
         CREATE TABLE uses (use_id int PRIMARY KEY, ref_code int);
         CREATE TABLE notes (note_code varchar(10) PRIMARY KEY, body varchar(40));
         CREATE TABLE lines (order_no int, line_no int, qty int, PRIMARY KEY (order_no, line_no));
-        CREATE TABLE line_events (event_id int PRIMARY KEY, order_no int, line_no int)""",
+        CREATE TABLE line_events (event_id int PRIMARY KEY, order_no int, line_no int);
+        CREATE TABLE balances (month_no int, branch_no int, amount int, PRIMARY KEY (month_no, branch_no), INDEX by_branch (branch_no));
+        CREATE TABLE branch_visits (visit_id int PRIMARY KEY, branch_no int);
+        CREATE TABLE note_uses (use_id int PRIMARY KEY, note_code varchar(10))""",
                            *values("accounts", accounts), *values("events", events), *values("refs", refs),
                            *values("uses", uses), *values("notes", notes), *values("lines", test_sampling.LINES),
-                           *values("line_events", test_sampling.LINE_EVENTS),
+                           *values("line_events", test_sampling.LINE_EVENTS), *values("balances", test_sampling.BALANCES),
+                           *values("branch_visits", test_sampling.BRANCH_VISITS), *values("note_uses", test_sampling.NOTE_USES),
                            "ALTER TABLE line_events WITH NOCHECK ADD FOREIGN KEY (order_no, line_no) REFERENCES lines"])
 
 
@@ -229,32 +266,58 @@ def test_every_sql_in_the_report_runs_on_the_server(ms, admin):
 
 
 def test_text_dates(admin):
-    db = admin.database(text_date_tables(zone="DATETIMEOFFSET", time="DATETIME2"))
-    con = admin.connect(db["db"])
-
-    def run(sql):
-        with con.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
-
-    try:
-        check_text_dates(db["url"], run)
-    finally:
-        con.close()
+    with admin.tables(text_date_tables(zone="DATETIMEOFFSET", time="DATETIME2")) as (url, run):
+        check_text_dates(url, run)
 
 
 @pytest.mark.parametrize("time, time_as", [("DATETIME2", "'{}'"), ("DATETIMEOFFSET", "'{} +00:00'")])
-def test_the_sql_lists_the_counted_rows(admin, date_config, time, time_as):
-    db = admin.database(mixed_date_tables(time, time_as=time_as))
+def test_the_sql_lists_the_counted_rows(admin, tmp_path, date_config, time, time_as):
+    with admin.tables(mixed_date_tables(time, time_as=time_as)) as (url, run):
+        check_counts(with_files(tmp_path / "rows", url, config=date_config), run)
+
+
+def test_words_that_need_quotes(admin):
+    assert {"user", "percent"} <= refused(asking(admin.con), known_words(), lambda w: f"[{w}]") <= RESERVED_MORE
+
+
+@pytest.mark.parametrize("time, time_as", [("datetime2", "'{}'"), ("datetimeoffset", "'{} +00:00'")])
+def test_the_conditions_of_the_user(admin, tmp_path, time, time_as):
+    types = {"K": "int", "N": "decimal(10, 2)", "D": "date", "T": time, "S": "varchar(20)", "B": "bit"}
+    with admin.tables(named_table(types, lambda x: f"[{x}]", time=time_as)) as (url, run):
+        check_named(profile(url, config=named_checks(tmp_path)), run)
+
+
+def test_a_number_that_is_none(admin):
+    with admin.tables(table_statements(bad_number_tables(), TYPES)) as (url, run):
+        check_bad_number(profile(url, config=False), run)
+
+
+def test_numbers_that_are_kept_as_text(admin, tmp_path):
+    with admin.tables(table_statements(text_numbers(), TYPES)) as (url, run):
+        check_text_numbers(with_files(tmp_path / "rows", url, config=text_number_checks(tmp_path)), run)
+
+
+@pytest.mark.parametrize("what", list(COUNTED))
+def test_the_sql_of_every_check_lists_the_counted_rows(admin, tmp_path, monkeypatch, what):
+    tables, keys, check = COUNTED[what]
+    with admin.tables(table_statements(tables(), TYPES, keys=keys, text="N'{}'")) as (url, run):
+        check(with_files(tmp_path, url), run)
+        if what == "values":
+            few_rows(tmp_path / "few", url, monkeypatch)
+        if what == "parts":  # the orders are looked up on the server
+            check(profile(url, sample=PART_READ), run)
+
+
+def test_session_that_is_gone(admin, monkeypatch, tmp_path):
+    db = admin.database(table_statements(archive_shop(), TYPES, keys=True, text="N'{}'"))
+    check_lost_session(db["url"], monkeypatch, tmp_path)
+
+
+def test_data_moved_from_files(admin, tmp_path):
+    db = admin.database(table_statements(moved_tables(), TYPES, text="N'{}'"))
     con = admin.connect(db["db"])
-
-    def run(sql):
-        with con.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
-
     try:
-        check_counts(profile(db["url"], config=date_config), run)
+        check_moved(tmp_path, db["url"], lambda sql: admin.run(con, sql))
     finally:
         con.close()
 

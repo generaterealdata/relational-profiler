@@ -1,27 +1,27 @@
-"""The totals check: a parent number against the sum of its child rows, along a link. Advisory only.
+"""The totals check: a number of the parent row against what its child rows add up to, along a link. Advisory only.
 
-Real totals often differ for good reasons (tax, discounts, shipping, refunds, deleted or cancelled rows,
-rounding), so the result is information ("matches in X% of rows, typical gap Y"), never an error unless the user
-asks for one with `--fail-on totals`.
+Real totals often differ for good reasons (tax, discounts, shipping, refunds, deleted or cancelled rows, rounding), so the result is
+information ("matches in X% of rows, typical gap Y"), never an error unless the user asks for one with `--fail-on totals`.
 
-Pairs are found by name. When the two names share a word (total ~ line_total), half of the rows adding up is enough to
-report the pair. Names that only fit each other (total ~ amount, grand_total ~ subtotal, total ~ price) are reported when
-nearly all rows add up, several of them from more than one child row, and no other column turns out to be a quantity that
-the child column has to be multiplied by (`_adds_up_clearly`).
+Pairs are found by name. When the two names share a word (total ~ line_total), half of the rows adding up is enough to report the pair.
+Names that only fit each other (total ~ amount, grand_total ~ subtotal, total ~ price) are reported when nearly all rows add up, several
+of them from more than one child row, and no other column turns out to be a quantity that the child column has to be multiplied by
+(`_adds_up_clearly`). totalforms.py finds the totals that need more than one column, and the counts and averages that a parent row
+keeps; totalwhy.py looks for the reason when a total is off.
 """
 
 from __future__ import annotations
 
-import math
 import re
-from dataclasses import dataclass
-
-import duckdb
+from dataclasses import dataclass, replace
 
 from .keys import Link
-from .loader import Column, Database, InputError, as_text, as_written, qi
+from .conditions import as_written, check_condition, sql_condition
+from .loader import Column, Database, InputError, Table, as_text, paired, qi, set_aside
 from .names import id_like_name, normalize, singular, table_stems
-from .util import json_value, n_of, rnd
+from .sqlitetext import itself, stray_text
+from .sqltext import _NAMED, engine, free_name, sql_join, sql_name, sql_one_per_key, sql_readable, sql_table, sql_unreadable
+from .util import DATABASES, json_value, percent, rnd
 
 MONEY_WORDS = {"total", "amount", "amt", "subtotal", "sum", "value", "net", "gross"}
 # words that say nothing about WHAT is added up: order_total, line_total, grand_total and total_amount can all match
@@ -40,36 +40,104 @@ MAX_AUTO_PER_LINK = 3  # pairs of different names; pairs with the same name are 
 MAX_SAME_NAME_PER_LINK = 20
 DEFAULT_TOLERANCE = 0.01
 
+# what is done with one more column: as the report says it, and in SQL. A share is 0.2, a percentage is 20
+HOW = {"x": (" x {}", " * {}"), "+": (" + {}", " + {}"), "-": (" - {}", " - {}"),
+       "x+": (" x (1 + {})", " * (1 + {})"), "x-": (" x (1 - {})", " * (1 - {})"),
+       "%+": (" x (1 + {} / 100)", " * (1 + {} / 100.0)"), "%-": (" x (1 - {} / 100)", " * (1 - {} / 100.0)")}
+SUM, COUNT, AVERAGE = "sum", "count", "average"
+
 
 @dataclass
 class TotalsSpec:
     parent_table: str
     parent_column: str
     child_table: str
-    child_column: str
+    child_column: str  # "" when the child rows are only counted
     origin: str = "user"  # user (--total), config (the links file) or auto (found by name)
     tolerance: float | None = None  # per check, from the links file; None: the run's setting
     tolerance_pct: float | None = None
     where: dict[str, str] | None = None  # per check, added to (and overriding) the run's filters
     loose: bool = False  # auto: the names fit but share no word, so the numbers must be clear
+    parts: tuple = ()  # more columns of the child row, (HOW, column): (("x", "unit_price"), ("x-", "discount"))
+    plus: tuple = ()  # columns of the parent row that go with the sum: (("+", "shipping"), ("-", "voucher"))
+    how: str = SUM  # sum, count or average
+    written: str | None = None  # the child side as the user wrote it, when it can be read in two ways
+
+    @property
+    def id(self) -> str:
+        child = f"{self.child_table}.{self.child_column}" if self.child_column else self.child_table
+        inside, behind = ("".join(HOW[h][0].format(c) for h, c in more) for more in (self.parts, self.plus))
+        return f"{self.parent_table}.{self.parent_column} = {self.how}({child}{inside}){behind}"
+
+    @property
+    def plain(self) -> bool:
+        """One column against the sum of one other."""
+        return self.how == SUM and not self.parts and not self.plus
+
+
+@dataclass
+class Check:
+    """A totals check that is ready to run: the link to add up along, and what the run and the links file say about it."""
+    spec: TotalsSpec
+    link: Link
+    where: dict[str, str]
+    tol: float
+    pct: float
+
+
+# ------------------------------------------------------------------ what the user writes
+
+_SHARE = re.compile(r"\(\s*1\s*([+-])\s*(.+?)\s*(/\s*100(?:\.0)?)?\s*\)")
+_NEXT = re.compile(r"\s*[*\u00d7]\s*|\s+x\s+|\s+([+-])\s+(?![^(]*\))")
+_CALL = re.compile(r"(sum|count|avg|average)\s*\(", re.I)
+
+
+def _call(text: str) -> tuple[str, str, str] | None:
+    """`sum(a x (1 - b)) + c` -> sum, `a x (1 - b)`, `+ c`."""
+    m = _CALL.match(text)
+    depth = 1
+    for i in range(m.end() if m else len(text), len(text)):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        if not depth:
+            how, rest = m[1].lower(), text[i + 1:].strip()
+            return {"sum": SUM, "count": COUNT}.get(how, AVERAGE), text[m.end():i].strip(), " " + re.sub(r"^([+-])\s*", r"\1 ", rest)
+    return None
+
+
+def _terms(text: str) -> list[tuple[str, str]]:
+    """`quantity x unit_price x (1 - discount) + tax` -> x quantity, x unit_price, x- discount, + tax."""
+    out, start, sign = [], 0, "x"
+    for m in [*_NEXT.finditer(text), None]:
+        term = text[start:m.start() if m else len(text)].strip()
+        share = _SHARE.fullmatch(term) if sign == "x" else None
+        if term:
+            out.append((("%" if share[3] else "x") + share[1], share[2]) if share else (sign, term))
+        if m:
+            start, sign = m.end(), m[1] or "x"
+    return out
 
 
 def parse_total_spec(text: str) -> TotalsSpec:
-    """`orders.total=order_items.line_total` (parent = child)."""
+    """`orders.total = order_items.line_total` (parent = child), or as the report writes it, with more columns:
+    `orders.total = sum(order_items.quantity x unit_price) + shipping`, `customers.order_count = count(orders)`."""
     if "=" not in text:
         raise InputError(f"--total needs the form PARENT_TABLE.COLUMN=CHILD_TABLE.COLUMN, got: {text}")
     left, right = (s.strip() for s in text.split("=", 1))
-    if left.lower().startswith("sum(") and left.endswith(")"):
+    if _call(left) and not _call(right):
         left, right = right, left
-    if right.lower().startswith("sum(") and right.endswith(")"):
-        right = right[4:-1].strip()
-    parts = []
-    for side in (left, right):
-        if "." not in side:
-            raise InputError(f"--total: '{side}' must be TABLE.COLUMN")
-        t, c = side.rsplit(".", 1)
-        parts.append((t.strip(), c.strip()))
-    return TotalsSpec(parts[0][0], parts[0][1], parts[1][0], parts[1][1], "user")
+    how, child, rest = _call(right) or (SUM, right, "")
+    plus = _terms(rest)
+    pt, dot, pc = left.rpartition(".")
+    if not dot:
+        raise InputError(f"--total: '{left}' must be TABLE.COLUMN")
+    if how == COUNT:
+        return TotalsSpec(pt.strip(), pc.strip(), child.removesuffix(".*").strip(), "", "user", plus=tuple(plus), how=how)
+    (_, first), *parts = _terms(child) or [("x", "")]
+    ct, dot, cc = first.rpartition(".")
+    if not dot:
+        raise InputError(f"--total: '{child}' must be TABLE.COLUMN")
+    return TotalsSpec(pt.strip(), pc.strip(), ct.strip(), cc.strip(), "user", parts=tuple(parts), plus=tuple(plus), how=how,
+                      written=child if parts else None)
 
 
 def parse_where(text: str) -> tuple[str, str]:
@@ -82,16 +150,56 @@ def parse_where(text: str) -> tuple[str, str]:
     return t.strip(), expr.strip()
 
 
-def _numeric(c: Column) -> bool:
+def _find_table(db: Database, name: str) -> Table:
+    t = db.find_table(name)
+    if t is None:
+        raise InputError(f"--total: no table named '{name}'. Tables: {', '.join(x.name for x in db.tables)}")
+    return t
+
+
+def _resolve(db: Database, s: TotalsSpec) -> TotalsSpec:
+    """The check with the names that its tables and columns really have."""
+    if s.written:  # a column can be called "Price - EUR"
+        table, _, column = s.written.rpartition(".")
+        t = db.find_table(table)
+        if t and column.lower() in [c.name.lower() for c in t.columns]:
+            s = replace(s, child_table=table, child_column=column, parts=())
+    pt, ct = _find_table(db, s.parent_table), _find_table(db, s.child_table)
+
+    def number(t: Table, name: str) -> str:
+        table, _, column = name.rpartition(".")
+        c = t.find_column(column if table and db.find_table(table) is t else name, "--total")
+        if not numeric(c):
+            raise InputError(f"--total: {t.name}.{c.name} does not hold numbers (it is {c.type})")
+        return c.name
+
+    return replace(s, parent_table=pt.name, parent_column=number(pt, s.parent_column), child_table=ct.name,
+                   child_column=number(ct, s.child_column) if s.child_column else "", origin=s.origin if s.origin != "auto" else "user",
+                   parts=tuple((h, number(ct, c)) for h, c in s.parts), plus=tuple((h, number(pt, c)) for h, c in s.plus))
+
+
+def _validate_where(db: Database, where: dict[str, str]) -> dict[str, str]:
+    out = {}
+    for tname, expr in where.items():
+        t = db.find_table(tname)
+        if t is None:
+            raise InputError(f"--where: no table named '{tname}'. Tables: {', '.join(x.name for x in db.tables)}")
+        check_condition(db.con, t, expr, "--where")
+        out[t.name] = expr
+    return out
+
+
+# ------------------------------------------------------------------ pairs that are found by name
+
+def numeric(c: Column) -> bool:
     return c.kind in ("integer", "decimal") and not c.is_text
 
 
-def _money_tokens(name: str) -> set[str]:
-    toks = set(normalize(name).split("_"))
-    return toks & MONEY_WORDS
+def money_words(name: str) -> set[str]:
+    return set(normalize(name).split("_")) & MONEY_WORDS
 
 
-def _subject(name: str, *tables: str) -> set[str]:
+def subject(name: str, *tables: str) -> set[str]:
     """What a total is a total of: total_tax -> {tax}, orders.order_total -> {}, total_race_wins -> {race, win}."""
     own = {w for t in tables for s in table_stems(t) for w in s.split("_")}
     return {singular(w) for w in normalize(name).split("_")} - MONEY_WORDS - PLAIN_WORDS - own
@@ -107,16 +215,16 @@ def auto_specs(db: Database, links: list[Link]) -> list[TotalsSpec]:
         pt, ct = db.table(l.parent_table), db.table(l.child_table)
         pairs, loose = [], []
         for pc in pt.columns:
-            if pc.name == l.parent_column or not _numeric(pc) or id_like_name(pc.name):
+            if pc.name == l.parent_column or not numeric(pc) or id_like_name(pc.name):
                 continue
-            ptok = _money_tokens(pc.name)
+            ptok = money_words(pc.name)
             if not ptok:
                 continue
             for cc in ct.columns:
-                if cc.name == l.child_column or not _numeric(cc) or id_like_name(cc.name):
+                if cc.name == l.child_column or not numeric(cc) or id_like_name(cc.name):
                     continue
-                shared = ptok & _money_tokens(cc.name)
-                same_subject = (_subject(pc.name, pt.name, ct.name) == _subject(cc.name, pt.name, ct.name)
+                shared = ptok & money_words(cc.name)
+                same_subject = (subject(pc.name, pt.name, ct.name) == subject(cc.name, pt.name, ct.name)
                                 or normalize(pc.name) == normalize(cc.name))
                 if shared and same_subject:
                     exact = normalize(pc.name) == normalize(cc.name)
@@ -132,20 +240,6 @@ def auto_specs(db: Database, links: list[Link]) -> list[TotalsSpec]:
     return out
 
 
-def _validate_where(db: Database, where: dict[str, str]) -> dict[str, str]:
-    out = {}
-    for tname, expr in where.items():
-        t = db.find_table(tname)
-        if t is None:
-            raise InputError(f"--where: no table named '{tname}'. Tables: {', '.join(x.name for x in db.tables)}")
-        try:
-            db.con.execute(f"SELECT count(*) FROM {t.sql} WHERE ({as_written(t, expr)})").fetchone()
-        except duckdb.Error as exc:
-            raise InputError(f"--where for {t.name} is not a valid condition: {str(exc).splitlines()[0]}") from exc
-        out[t.name] = expr
-    return out
-
-
 def _find_link(links: list[Link], parent: str, child: str) -> Link | None:
     cands = [l for l in links if l.parent_table == parent and l.child_table == child and l.status != "rejected"
              and not l.composite]  # the totals check sums along one column
@@ -157,35 +251,24 @@ def _find_link(links: list[Link], parent: str, child: str) -> Link | None:
 def run_totals(db: Database, links: list[Link], specs: list[TotalsSpec] | None = None,
                where: dict[str, str] | None = None, tolerance: float = DEFAULT_TOLERANCE,
                tolerance_pct: float = 0.0, auto: bool = True, include_values: bool = True) -> list[dict]:
+    from .totalforms import better_form, more_totals
+
     where = _validate_where(db, where or {})
-    todo: list[TotalsSpec] = []
-    for s in specs or []:
-        pt, ct = db.find_table(s.parent_table), db.find_table(s.child_table)
-        for name, t in ((s.parent_table, pt), (s.child_table, ct)):
-            if t is None:
-                raise InputError(f"--total: no table named '{name}'. Tables: {', '.join(x.name for x in db.tables)}")
-        for t, col in ((pt, s.parent_column), (ct, s.child_column)):
-            try:
-                c = t.column(col)
-            except KeyError:
-                raise InputError(f"--total: table {t.name} has no column '{col}'") from None
-            if not _numeric(c):
-                raise InputError(f"--total: {t.name}.{col} does not hold numbers (it is {c.type})")
-        own_where = _validate_where(db, s.where) if s.where else None
-        todo.append(TotalsSpec(pt.name, pt.column(s.parent_column).name, ct.name, ct.column(s.child_column).name,
-                               s.origin if s.origin != "auto" else "user", s.tolerance, s.tolerance_pct, own_where))
+    todo = [replace(_resolve(db, s), where=_validate_where(db, s.where) if s.where else None) for s in specs or []]
     if auto:
         have = {(s.parent_table, s.parent_column, s.child_table, s.child_column) for s in todo}
         todo += [s for s in auto_specs(db, links)
                  if (s.parent_table, s.parent_column, s.child_table, s.child_column) not in have]
 
+    def ready(s: TotalsSpec, link: Link) -> Check:
+        return Check(s, link, {**where, **(s.where or {})}, tolerance if s.tolerance is None else s.tolerance,
+                     tolerance_pct if s.tolerance_pct is None else s.tolerance_pct)
+
     results, loose = [], []
     for s in todo:
         if db.table(s.child_table).sampled:  # rows that were not read would be missing from every sum
             if s.origin != "auto":
-                db.warnings.append(f"The totals check {s.parent_table}.{s.parent_column} = sum({s.child_table}."
-                                   f"{s.child_column}) was not done: only part of {s.child_table} was read. Leave out "
-                                   f"--sample to check it.")
+                db.warnings.append(f"The totals check {s.id} was not done: only part of {s.child_table} was read. Leave out --sample to check it.")
             continue
         link = _find_link(links, s.parent_table, s.child_table)
         if link is None:
@@ -193,45 +276,66 @@ def run_totals(db: Database, links: list[Link], specs: list[TotalsSpec] | None =
                 f"--total: no link was found from {s.child_table} to {s.parent_table}, so there is nothing to sum "
                 f"along. Check the table order: PARENT.column=CHILD.column."
             )
-        w = dict(where)
-        w.update(s.where or {})
-        tol = tolerance if s.tolerance is None else s.tolerance
-        pct = tolerance_pct if s.tolerance_pct is None else s.tolerance_pct
-        values = include_values and (s.parent_table, link.parent_column) not in db.hidden
+        check = ready(s, link)
         if s.loose:
-            if share := _adds_up_clearly(db, s, link, w, tol, pct):
-                loose.append((-share, len(loose), s, link, w, tol, pct, values))
+            if share := _adds_up_clearly(db, check):
+                loose.append((-share, len(loose), check))
             continue
-        r = _run_one(db, s, link, w, tol, pct, values, include_values)
+        r = _run_one(db, check, include_values)
         if s.origin == "auto" and r["parents_compared"] and r["match_share"] < MIN_AUTO_MATCH and not any(
-                x["pattern"] in ("ratio", "difference", "rounding", "status_value") for x in r["explanations"]):
+                x["pattern"] in ("ratio", "difference", "rounding", "status_value", "left_out", "copies") for x in r["explanations"]):
             continue  # the names looked like a total, the numbers say it is not one: nothing to report
-        results.append(r)
+        if s.origin == "auto" and r["parents_compared"] >= 5:
+            whole, part = db.table(s.parent_table).column(s.parent_column), db.table(s.child_table).column(s.child_column)
+            if whole.distinct == 1 and (r["match_share"] < 0.5 or part.distinct == 1 and part.low == whole.low):
+                continue  # one amount for all rows is a fee or a price; it is a total only when most of them add up, and not a copy of it
+        results.append((check, r))
     # Each total is explained once, and each child column explains one total: the pair that fits best.
-    used = {(r["parent"]["table"], r["parent"]["column"], r["child"]["table"], "whole") for r in results}
-    used |= {(r["parent"]["table"], r["child"]["column"], r["child"]["table"], "part") for r in results}
-    for _, _, s, link, w, tol, pct, values in sorted(loose, key=lambda x: x[:2]):
+    used = {(c.spec.parent_table, c.spec.parent_column, c.spec.child_table, "whole") for c, _ in results}
+    used |= {(c.spec.parent_table, c.spec.child_column, c.spec.child_table, "part") for c, _ in results}
+    for _, _, check in sorted(loose, key=lambda x: x[:2]):
+        s = check.spec
         mine = {(s.parent_table, s.parent_column, s.child_table, "whole"), (s.parent_table, s.child_column, s.child_table, "part")}
         if not mine & used:
             used |= mine
-            results.append(_run_one(db, s, link, w, tol, pct, values, include_values))
-    return results
+            results.append((check, _run_one(db, check, include_values)))
+    # A total can be more than the sum of one column: quantity x price, a discount, tax and shipping next to it.
+    for i, (check, r) in enumerate(results):
+        if r["mismatches"] and (more := better_form(db, check)):
+            if check.spec.origin == "auto":
+                check = replace(check, spec=more)
+                results[i] = check, _run_one(db, check, include_values)
+            else:
+                _suggest(db, r, check, more)
+    if auto:
+        results += [(check, _run_one(db, check, include_values)) for check in more_totals(db, links, results, ready)]
+    return [r for _, r in results]
 
 
-def _adds_up_clearly(db, s: TotalsSpec, link: Link, where, tol_abs, tol_pct) -> float | None:
+def _suggest(db: Database, r: dict, check: Check, more: TotalsSpec) -> None:
+    """The user named the pair, so it is checked as it is, and the report says what is missing in it."""
+    left = db.con.execute(gaps_sql(db, replace(check, spec=more)) + "SELECT count(*) FILTER (WHERE bad) FROM m").fetchone()[0]
+    n, bad = r["mismatches"] - left, r["mismatches"]
+    r["explanations"].insert(0, {
+        "pattern": "columns", "rows": n, "share": rnd(n / bad, 4),
+        "message": f"{n:,} of {bad:,} gaps {'goes' if n == 1 else 'go'} away with {more.id}", "suggestion": f'--total "{more.id}"'})
+
+
+def _adds_up_clearly(db: Database, check: Check) -> float | None:
     """The share of parents that add up, when it is clear enough to report a pair whose names share no word."""
+    s, link = check.spec, check.link
     ct = db.table(s.child_table)
-    base = _gaps_sql(db, s, link, where, tol_abs, tol_pct)
+    base = gaps_sql(db, check)
     n, ok, several, totals = db.con.execute(
         base + "SELECT count(*), count(*) FILTER (WHERE NOT bad), count(*) FILTER (WHERE NOT bad AND n >= 2 AND pv <> 0), "
                "count(DISTINCT pv) FILTER (WHERE NOT bad AND n >= 2 AND pv <> 0) FROM m WHERE pv IS NOT NULL").fetchone()
     if not n or ok / n < CLEAR_MATCH or several < CLEAR_PARENTS or totals < 3:
         return None
     for c in ct.columns:  # a price per piece: right only while every quantity is 1
-        if c.name in (s.child_column, link.child_column) or not _numeric(c) or id_like_name(c.name):
+        if c.name in (s.child_column, link.child_column) or not numeric(c) or id_like_name(c.name):
             continue
-        times = _gaps_sql(db, s, link, where, tol_abs, tol_pct, by=c.name)
-        child = as_text(ct.column(link.child_column), db.table(s.parent_table).column(link.parent_column))("")
+        times = gaps_sql(db, replace(check, spec=replace(s, parts=(("x", c.name),))))
+        child = paired(ct.column(link.child_column), db.table(s.parent_table).column(link.parent_column))("")
         joined = (f"{base}, x AS ({times} SELECT k, bad FROM m), q AS (SELECT {child} AS k, "
                   f"bool_or({qi(c.name)} <> 1) AS many FROM {ct.sql} GROUP BY 1) ")
         solved, many, wrong = db.con.execute(
@@ -244,31 +348,117 @@ def _adds_up_clearly(db, s: TotalsSpec, link: Link, where, tol_abs, tol_pct) -> 
     return ok / n
 
 
-def _gaps_sql(db, s: TotalsSpec, link: Link, where, tol_abs, tol_pct, by: str | None = None) -> str:
-    """`WITH ... m AS (...)`: one row per parent with its value pv, the child sum cs and whether they differ (bad).
-    by: a child column to multiply by before adding up."""
+# ------------------------------------------------------------------ one check
+
+def _double(column: str) -> str:
+    return f"CAST({qi(column)} AS DOUBLE)"
+
+
+def child_value(s: TotalsSpec) -> str:
+    """What one child row adds, in DuckDB's SQL."""
+    return "1" if s.how == COUNT else _double(s.child_column) + "".join(
+        HOW[h][1].format(_double(c) if h == "x" else f"coalesce({_double(c)}, 0)") for h, c in s.parts)
+
+
+def tolerance_of(db: Database, check: Check) -> float:
+    """How far apart the two may be. An average that is kept with one digit (4.3) can be 0.05 away from the exact one."""
+    if check.spec.how != AVERAGE:
+        return check.tol
+    pt = db.table(check.spec.parent_table)
+    digits = db.con.execute(f"SELECT max(length(rtrim(split_part(CAST({qi(check.spec.parent_column)} AS VARCHAR), '.', 2), '0'))) FROM {pt.sql}").fetchone()[0]
+    return max(check.tol, 0.5 * 10 ** -(digits or 0))
+
+
+def _lost(t: Table, *names: str) -> str:
+    """The condition that a row of Table.every has an amount that could not be read (12 kg, NaN) in one of these columns: nobody knows what it
+    adds up to."""
+    return " OR ".join(f"{set_aside(c)} IS NOT NULL" for c in t.columns if c.name in names and c.aside)
+
+
+def gaps_sql(db: Database, check: Check, once: bool = False) -> str:
+    """`WITH ... m AS (...)`: one row per parent with its value pv, what the child rows give cs, and whether the two differ (bad).
+    once: child rows that are exact copies of each other count once."""
+    s, link, where = check.spec, check.link, check.where
     pt, ct = db.table(s.parent_table), db.table(s.child_table)
-    pk, fk = qi(link.parent_column), qi(link.child_column)
     lp, lc = pt.column(link.parent_column), ct.column(link.child_column)
-    pcol, ccol = qi(s.parent_column), qi(s.child_column)
-    part = f"CAST({ccol} AS DOUBLE)" + (f" * CAST({qi(by)} AS DOUBLE)" if by else "")
     pf = f" AND ({as_written(pt, where[pt.name])})" if pt.name in where else ""
     cf = f" AND ({as_written(ct, where[ct.name])})" if ct.name in where else ""
-    rel = tol_pct / 100.0
+    more = "".join(f", {_double(c)} AS p{i}" for i, (_, c) in enumerate(s.plus))
+    lost, of_rows = _lost(pt, *(c for _, c in s.plus)), _lost(ct, s.child_column, *(c for _, c in s.parts))
+    pv = f"CASE WHEN {lost} THEN NULL ELSE {_double(s.parent_column)} END" if lost else _double(s.parent_column)
+    par = (f"SELECT {paired(lp, lc)('')} AS k, {as_text(lp, lc)('')} AS key, {pv} AS pv{more} FROM {pt.every} "
+           f"WHERE {qi(lp.name)} IS NOT NULL{pf}")
+    if pt.shares(lp.name):  # two rows with one key and different totals: nobody can say to which the child rows belong
+        cols = ["pv"] + [f"p{i}" for i in range(len(s.plus))]
+        par = (f"SELECT k, min(key) AS key, {', '.join(f'min({c}) AS {c}' for c in cols)} FROM ({par}) GROUP BY k "
+               f"HAVING {' AND '.join(f'count(DISTINCT {c}) <= 1' for c in cols)}")
+    rows = f"(SELECT DISTINCT * FROM {ct.every})" if once else ct.every
+    pv, also = ("CASE WHEN ch.lost THEN NULL ELSE par.pv END", f", bool_or({of_rows}) AS lost") if of_rows else ("par.pv", "")
+    cs = "coalesce(ch.s, 0)" + "".join(HOW[h][1].format(f"coalesce(par.p{i}, 0)") for i, (h, _) in enumerate(s.plus))
     return (
-        f"WITH par AS (SELECT {as_text(lp, lc)('')} AS k, CAST({pcol} AS DOUBLE) AS pv FROM {pt.sql} "
-        f"WHERE {pk} IS NOT NULL{pf}), "
-        f"ch AS (SELECT {as_text(lc, lp)('')} AS k, sum({part}) AS s, count(*) AS n FROM {ct.sql} "
-        f"WHERE {fk} IS NOT NULL{cf} GROUP BY 1), "
-        f"j AS (SELECT par.k, par.pv, coalesce(ch.s, 0) AS cs, ch.n IS NULL AS no_children, coalesce(ch.n, 0) AS n, "
-        f"par.pv - coalesce(ch.s, 0) AS gap FROM par LEFT JOIN ch ON par.k = ch.k), "
-        f"m AS (SELECT *, pv IS NOT NULL AND abs(gap) > greatest({tol_abs!r}, {rel!r} * abs(pv)) + 1e-9 AS bad FROM j) "
+        f"WITH par AS ({par}), "
+        f"ch AS (SELECT {paired(lc, lp)('')} AS k, {'avg' if s.how == AVERAGE else 'sum'}({child_value(s)}) AS s, count(*) AS n{also} FROM {rows} "
+        f"WHERE {qi(lc.name)} IS NOT NULL{cf} GROUP BY 1), "
+        f"j AS (SELECT par.k, par.key, {pv} AS pv, {cs} AS cs, ch.n IS NULL AS no_children, coalesce(ch.n, 0) AS n, "
+        f"par.pv - ({cs}) AS gap FROM par LEFT JOIN ch ON par.k = ch.k{' WHERE ch.n IS NOT NULL' if s.how == AVERAGE else ''}), "
+        f"m AS (SELECT *, pv IS NOT NULL AND abs(gap) > greatest({tolerance_of(db, check)!r}, {check.pct / 100.0!r} * abs(pv)) + 1e-9 AS bad FROM j) "
     )
 
 
-def _run_one(db, s: TotalsSpec, link: Link, where, tol_abs, tol_pct, show_keys: bool, include_values: bool) -> dict:
+def _shown_sql(db: Database, check: Check) -> str | None:
+    """SQL for the reader that lists the parent rows that differ, with what the total should be."""
+    s, link = check.spec, check.link
     pt, ct = db.table(s.parent_table), db.table(s.child_table)
-    base = _gaps_sql(db, s, link, where, tol_abs, tol_pct)
+    lp, lc = pt.column(link.parent_column), ct.column(link.child_column)
+    on, (only, other) = sql_join(lc, lp), (sql_condition(t, x) if (x := check.where.get(t.name)) else None for t in (pt, ct))
+    if on is None or (only or other) and (db.kind in DATABASES or db.dump_engine) or only and pt.shares(lp.name):
+        return None  # the conditions are DuckDB's SQL
+    value = "COUNT(*)" if s.how == COUNT else sql_name(s.child_column) + "".join(
+        HOW[h][1].format(sql_name(c) if h == "x" else f"COALESCE({sql_name(c)}, 0)") for h, c in s.parts)
+    value = {SUM: f"SUM({value})", AVERAGE: f"AVG(1.0 * {value})"}.get(s.how, value)
+    fk, total, found = sql_name(lc.name), f"p.{sql_name(s.parent_column)}", free_name("child_total", ct)
+    lines = f"SELECT {fk}, {value} AS {found} FROM {sql_table(ct.name)}{f' WHERE {other}' if other else ''} GROUP BY {fk}"
+    rows = f"(SELECT * FROM {sql_table(pt.name)} WHERE {only})" if only else sql_one_per_key(pt, lp.name, s.parent_column, *(c for _, c in s.plus))
+    should = f"c.{found}" if s.how == AVERAGE else f"COALESCE(c.{found}, 0)"
+    should += "".join(HOW[h][1].format(f"COALESCE(p.{sql_name(c)}, 0)") for h, c in s.plus)
+    gap = f"ABS({total} - {f'({should})' if s.plus else should})"
+    cond = f"{gap} > " + f"{tolerance_of(db, check) + 1e-9:.9f}".rstrip("0").rstrip(".")
+    if check.pct:
+        cond += f"\n  AND {gap} > ABS({total}) * {check.pct / 100:g}"
+    if lp.profile and lp.profile["nulls"]:
+        cond += f"\n  AND p.{sql_name(lp.name)} IS NOT NULL"
+    cond += sql_readable(*(pt.column(c) for c in (s.parent_column, *(c for _, c in s.plus))), ref="p.")
+    odd = [x for c in map(ct.column, filter(None, (s.child_column, *(c for _, c in s.parts)))) if c.aside and (x := sql_unreadable(c, "c.") or _left_empty(c))]
+    if odd:
+        texts = engine() not in _NAMED and any(ct.column(n).stored for n in (s.child_column, *(c for _, c in s.parts)) if n)
+        cond += f"\n  AND NOT EXISTS (SELECT 1 FROM {itself(ct.name) if texts else f'{sql_table(ct.name)} c'} WHERE {on} AND ({' OR '.join(odd)}))"
+    return (f"SELECT p.{sql_name(lp.name)}, {total}, {should} AS should_be\nFROM {rows} p\n{'' if s.how == AVERAGE else 'LEFT '}JOIN ({lines}) c ON {on}\n"
+            f"WHERE {cond}\nORDER BY {gap} DESC;")
+
+
+def _left_empty(c) -> str | None:
+    """sql_unreadable for a text file: who reads the column as numbers has nothing there. None when other rows are empty, too. Where the column of a
+    source with types is read by the query itself (sqlitetext.py), the texts can be asked for."""
+    if c.stored and c.strays and engine() not in _NAMED:
+        return stray_text(c, f"c.{sql_name(c.name)}")
+    return f"c.{sql_name(c.name)} IS NULL" if c.strays and c.profile and c.profile["nulls"] == c.strays["rows"] else None
+
+
+def _exact_sql(db: Database, check: Check) -> str:
+    """DuckDB's SQL for the rows that _shown_sql lists, with what only Table.every knows: which rows had an amount that could not be read."""
+    s, pt, ct = check.spec, db.table(check.spec.parent_table), db.table(check.spec.child_table)
+    added = [ct.column(c) for c in (s.child_column, *(c for _, c in s.parts)) if c] + [pt.column(c) for _, c in s.plus]
+    should = "CAST(cs AS HUGEINT)" if s.how != AVERAGE and all(c.kind == "integer" for c in added) else "cs"
+    return (f"{gaps_sql(db, check)}SELECT key AS {qi(check.link.parent_column)}, CAST(pv AS {pt.column(s.parent_column).db_type}) AS {qi(s.parent_column)}, "
+            f"{should} AS should_be FROM m WHERE bad ORDER BY round(abs(gap), 6) DESC, key")
+
+
+def _run_one(db: Database, check: Check, include_values: bool) -> dict:
+    from .totalwhy import explain
+
+    s, link = check.spec, check.link
+    pt, ct = db.table(s.parent_table), db.table(s.child_table)
+    base = gaps_sql(db, check)
     (compared, parent_nulls, matches, no_children, typical_gap, typical_rel, higher, lower,
      total_gap) = db.con.execute(
         base + "SELECT count(*) FILTER (WHERE pv IS NOT NULL), count(*) FILTER (WHERE pv IS NULL), "
@@ -277,25 +467,33 @@ def _run_one(db, s: TotalsSpec, link: Link, where, tol_abs, tol_pct, show_keys: 
         "count(*) FILTER (WHERE bad AND gap > 0), count(*) FILTER (WHERE bad AND gap < 0), "
         "sum(abs(gap)) FILTER (WHERE bad) FROM m"
     ).fetchone()
-    worst = []
-    if show_keys and compared - matches > 0:
-        worst = [{"key": json_value(k), "parent_value": rnd(pv, 6), "child_sum": rnd(cs, 6), "gap": rnd(g, 6)}
-                 for k, pv, cs, g in db.con.execute(
-                     base + f"SELECT k, pv, cs, gap FROM m WHERE bad "
-                            f"ORDER BY abs(gap) DESC, TRY_CAST(k AS DOUBLE) NULLS LAST, k LIMIT {WORST_ROWS}"
-                 ).fetchall()]
-    share = matches / compared if compared else None
     mism = compared - matches
-    summary = _summary(pt.name, compared, share, mism, typical_gap, typical_rel, higher, lower)
-    explanations = _explain(db, base, s, link, where, mism, include_values) if mism else []
+    worst, explanations = [], []
+    if mism:  # the rows that differ are kept: every reason that is tried looks at them again
+        db.con.execute(f"CREATE OR REPLACE TEMP TABLE rp_gaps AS {base} SELECT * FROM m WHERE bad")
+        try:
+            if include_values and not {(pt.name, link.parent_column), (pt.name, s.parent_column)} & db.hidden:
+                worst = [{"key": json_value(k), "parent_value": rnd(pv, 6), "child_sum": rnd(cs, 6), "gap": rnd(g, 6)}
+                         for k, pv, cs, g in db.con.execute(
+                             f"SELECT key, pv, cs, gap FROM rp_gaps ORDER BY round(abs(gap), 6) DESC, TRY_CAST(key AS DOUBLE) NULLS LAST, key LIMIT {WORST_ROWS}"
+                         ).fetchall()]
+            explanations = explain(db, check, mism, include_values)
+        finally:
+            db.con.execute("DROP TABLE IF EXISTS rp_gaps")
+    share, shown = matches / compared if compared else None, _shown_sql(db, check) if mism else None
+    if shown and (_lost(ct, s.child_column, *(c for _, c in s.parts)) or _lost(pt, s.parent_column, *(c for _, c in s.plus))):
+        db.exactly[shown] = _exact_sql(db, check)
+    summary = _summary(pt.name, compared, share, mism, typical_gap, typical_rel, higher, lower, what_is_added(s))
     return {
-        "id": f"{s.parent_table}.{s.parent_column} = sum({s.child_table}.{s.child_column})",
-        "parent": {"table": s.parent_table, "column": s.parent_column, "key": link.parent_column},
-        "child": {"table": s.child_table, "column": s.child_column, "key": link.child_column},
+        "id": s.id,
+        "parent": {"table": s.parent_table, "column": s.parent_column, "key": link.parent_column, "columns": [s.parent_column, *(c for _, c in s.plus)]},
+        "child": {"table": s.child_table, "column": s.child_column or None, "key": link.child_column,
+                  "columns": [s.child_column, *(c for _, c in s.parts)] if s.child_column else []},
+        "how": s.how,
         "link": link.id,
         "origin": s.origin,
-        "filters": {"parent": where.get(pt.name), "child": where.get(ct.name)},
-        "tolerance": {"absolute": tol_abs, "percent": tol_pct},
+        "filters": {"parent": check.where.get(pt.name), "child": check.where.get(ct.name)},
+        "tolerance": {"absolute": tolerance_of(db, check), "percent": check.pct},
         "parents_compared": compared,
         "parent_nulls": parent_nulls,
         "matches": matches,
@@ -310,153 +508,16 @@ def _run_one(db, s: TotalsSpec, link: Link, where, tol_abs, tol_pct, show_keys: 
         "worst": worst,
         "summary": summary,
         "explanations": explanations,
+        "sql": shown,
     }
 
 
-# ------------------------------------------------------------------ explaining the gaps
-
-MIN_PATTERN_ROWS = 3  # a ratio or a fixed difference needs at least this many gaps...
-MIN_PATTERN_SHARE = 0.5  # ...and at least this share of them
-STATUS_MAX_DISTINCT = 30
-STATUS_MIN_SHARE_OF_GAPS = 0.6  # the value holds at least 60% of the gaps...
-STATUS_MIN_BAD_SHARE = 0.8  # ...and at least 80% of the rows with that value differ
+def what_is_added(s: TotalsSpec) -> str:
+    """What the parent number is compared with, in words."""
+    return {COUNT: "the count", AVERAGE: "the average"}.get(s.how) or ("the sum" if s.plus else "the child sum")
 
 
-def _sql_text(v: str) -> str:
-    return "'" + v.replace("'", "''") + "'"
-
-
-def _where_name(name: str) -> str:
-    return name if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name) else '"' + name.replace('"', '""') + '"'
-
-
-def _of(n: int, total: int) -> str:
-    return f"{n:,} of {n_of(total, 'gap')}"
-
-
-def _fmt_ratio(r: float) -> str:
-    s = f"{r:.4f}".rstrip("0").rstrip(".")
-    return s
-
-
-def _status_columns(db: Database, pt, s: TotalsSpec, link: Link) -> list[Column]:
-    out = []
-    for c in pt.columns:
-        if c.name in (s.parent_column, link.parent_column) or c.id_like or (pt.name, c.name) in db.personal:
-            continue
-        p = c.profile or {}
-        if c.kind in ("text", "boolean") and 2 <= (p.get("distinct") or 0) <= STATUS_MAX_DISTINCT:
-            out.append(c)
-    return out
-
-
-def _explain(db: Database, base: str, s: TotalsSpec, link: Link, where: dict, bad: int, include_values: bool) -> list[dict]:
-    """Common reasons for totals gaps, said in plain words, with a suggestion where there is one."""
-    con = db.con
-    pt = db.table(s.parent_table)
-    key = as_text(pt.column(link.parent_column), db.table(s.child_table).column(link.child_column))("")
-    out: list[dict] = []
-
-    def add(pattern, rows, message, suggestion=None):
-        out.append({"pattern": pattern, "rows": rows, "share": rnd(rows / bad, 4), "message": message,
-                    "suggestion": suggestion})
-
-    # 1. the gaps sit in one value of a status-like column of the parent table
-    best = None
-    for c in _status_columns(db, pt, s, link):
-        rows = con.execute(
-            base + f", st AS (SELECT {key} AS k, CAST({qi(c.name)} AS VARCHAR) AS v "
-                   f"FROM {pt.sql}) "
-                   "SELECT st.v, count(*) FILTER (WHERE m.bad), count(*), count(*) FILTER (WHERE m.bad AND m.pv = 0) "
-                   "FROM m JOIN st ON m.k = st.k WHERE m.pv IS NOT NULL GROUP BY 1"
-        ).fetchall()
-        for v, b, n, z in rows:
-            if b >= 2 and b / bad >= STATUS_MIN_SHARE_OF_GAPS and b / n >= STATUS_MIN_BAD_SHARE:
-                if best is None or b > best[2]:
-                    best = (c, v, b, n, z)
-
-    # 2. the parent is 0 while child rows add up to more
-    zero = con.execute(base + "SELECT count(*) FROM m WHERE bad AND pv = 0").fetchone()[0]
-    zero_shown = zero and (zero >= MIN_PATTERN_ROWS or zero / bad >= MIN_PATTERN_SHARE)
-    pname = f"{s.parent_table}.{s.parent_column}"
-    if best:
-        c, v, b, n, z = best
-        shown = f"no {c.name}" if v is None else f"{c.name} = '{v}'" if include_values else f"the same {c.name}"
-        cond = (f"{_where_name(c.name)} <> {_sql_text(v)}" if v is not None
-                else f"{_where_name(c.name)} IS NOT NULL")
-        if pt.name in where:
-            cond = f"({where[pt.name]}) AND {cond}"
-        detail = "every such row differs" if b == n else f"{b / n * 100:.0f}% of those rows differ"
-        if zero_shown and z == zero:  # the zero parents are these rows: say it once
-            detail += f", and {pname} is 0 in {'all' if z == b else z} of them"
-            zero_shown = False
-        add("status_value", b,
-            f"{_of(b, bad)} are rows with {shown} ({detail}): probably rows to leave out of the check",
-            f'--where "{pt.name}: {cond}"' if include_values or v is None else None)
-    if zero_shown:
-        add("zero_parent", zero, f"{_of(zero, bad)} have {pname} = 0 while child rows add up to more: probably "
-                                 f"cancelled or void rows; leave them out with --where \"{pt.name}: ...\"")
-
-    # 3. parents with no child rows at all
-    lonely = con.execute(base + "SELECT count(*) FROM m WHERE bad AND no_children").fetchone()[0]
-    if lonely and (lonely >= MIN_PATTERN_ROWS or lonely / bad >= MIN_PATTERN_SHARE):
-        add("no_children", lonely, f"{_of(lonely, bad)} are {s.parent_table} rows with no {s.child_table} rows at all "
-                                   f"(child sum 0): deleted child rows, or a parent made without lines")
-
-    # The patterns below look at real gaps only: a zero parent or no children says nothing about tax or fees.
-    real = "bad AND pv <> 0 AND NOT no_children AND cs <> 0"
-    # 4. constant ratio: tax, a surcharge or a discount
-    cands = [r for (r,) in con.execute(
-        base + f"SELECT round(pv / cs, 3) AS r FROM m WHERE {real} GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 3"
-    ).fetchall()]
-    def fits(r0: float) -> int:
-        return con.execute(
-            base + f"SELECT count(*) FROM m WHERE {real} AND "
-                   f"abs(pv - {r0!r} * cs) <= greatest(0.015 * greatest(n, 1), 0.0005 * abs(pv))"
-        ).fetchone()[0]
-
-    best_ratio = None
-    for r0 in cands:
-        if r0 is None or abs(r0 - 1) < 0.001 or r0 <= 0:
-            continue
-        n = fits(r0)
-        if best_ratio is None or n > best_ratio[0]:
-            best_ratio = (n, r0)
-    if best_ratio and best_ratio[0] >= MIN_PATTERN_ROWS and best_ratio[0] / bad >= MIN_PATTERN_SHARE:
-        n, r = best_ratio
-        for digits in (2, 3):  # the simplest ratio that fits as many rows: 1.18, not 1.1797
-            if fits(round(r, digits)) >= n:
-                r = round(r, digits)
-                break
-        what = (f"tax or a surcharge of {(r - 1) * 100:.4g}%" if r > 1 else f"a discount of {(1 - r) * 100:.4g}%")
-        add("ratio", n, f"{s.parent_table}.{s.parent_column} = {_fmt_ratio(r)} \u00d7 the child sum in "
-                        f"{n / bad * 100:.0f}% of gaps ({n:,} of {bad:,}): looks like {what}")
-
-    # 5. constant difference: a fixed fee (shipping) or a fixed deduction
-    row = con.execute(
-        base + f"SELECT round(gap, 2) AS d, count(*) AS c FROM m WHERE {real} GROUP BY 1 ORDER BY c DESC, 1 LIMIT 1"
-    ).fetchone()
-    if row and row[1] >= MIN_PATTERN_ROWS and row[1] / bad >= MIN_PATTERN_SHARE and abs(row[0]) > 0:
-        d, n = row
-        what = "a fixed fee such as shipping" if d > 0 else "a fixed deduction such as a voucher"
-        sign = "+" if d > 0 else "\u2212"
-        add("difference", n, f"{s.parent_table}.{s.parent_column} = the child sum {sign} {_num(abs(d))} in "
-                             f"{n / bad * 100:.0f}% of gaps ({n:,} of {bad:,}): looks like {what}")
-
-    # 6. rounding-sized gaps: about a cent per child row
-    rn, worst = con.execute(
-        base + "SELECT count(*), max(abs(gap)) FROM m WHERE bad AND abs(gap) <= greatest(0.05, 0.01 * n)"
-    ).fetchone()
-    if rn and rn / bad >= MIN_PATTERN_SHARE:
-        tol = math.ceil(worst * 100 - 1e-9) / 100
-        add("rounding", rn, f"{_of(rn, bad)} are rounding-sized (at most {_num(worst)}): probably rounding of each "
-                            f"child row", f"--tolerance {tol:g}")
-
-    out.sort(key=lambda x: -x["rows"])
-    return out
-
-
-def _num(x: float) -> str:
+def num(x: float) -> str:
     if x is None:
         return "-"
     if abs(x - round(x)) < 1e-9:
@@ -464,21 +525,20 @@ def _num(x: float) -> str:
     return f"{x:,.2f}"
 
 
-def _summary(parent, compared, share, mism, gap, rel, higher, lower) -> str:
+def _summary(parent, compared, share, mism, gap, rel, higher, lower, what) -> str:
     if not compared:
         return f"no {parent} rows to compare"
-    pct = f"{share * 100:.1f}%".replace(".0%", "%")
-    s = f"matches in {pct} of {compared:,} {parent} rows"
+    s = f"matches in {percent(share)} of {compared:,} {parent} rows"
     if mism:
-        s += f"; typical gap {_num(gap)}"
+        s += f"; typical gap {num(gap)}"
         if rel is not None:
             r = abs(rel)
             if 0.995 <= r <= 1.005:
-                s += " (as large as the child sum)"
+                s += f" (as large as {what})"
             elif r < 10:
-                s += f" ({r * 100:.1f}% of the child sum)".replace(".0%", "%")
+                s += f" ({r * 100:.1f}% of {what})".replace(".0%", "%")
             else:
-                s += f" ({r:,.0f} times the child sum)"
+                s += f" ({r:,.0f} times {what})"
         if higher and not lower:
             s += "; the parent is higher in every mismatch"
         elif lower and not higher:

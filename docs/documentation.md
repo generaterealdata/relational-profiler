@@ -55,6 +55,17 @@ Write between the quotes and run the command again. The file is yours:
 A description that is empty shows the comment stored in the database, if there is one (PostgreSQL, MySQL, MariaDB, SQL Server,
 Oracle, DuckDB, and `COMMENT` in SQL files).
 
+## All pages in one folder
+
+```
+relational-profiler all DATA --open
+```
+
+reads the data once and writes the report (`report.html`), the [charts](explore.md) (`explore.html`) and this documentation into the
+folder `relational-profiler-pages`. Every page has tabs to the others, and each table and each finding a link to its place on
+them. Run it again later, and a fourth page, `changes.html`, says what changed since the last time. The documentation shows
+example values here, as the other pages do; `--mask-pii` or `--no-values` hides them everywhere.
+
 ## Keeping it in git
 
 The same data and the same version of relational-profiler give exactly the same files. There are no dates and row counts in

@@ -25,7 +25,8 @@ input; the package never needs them).
 python -m pytest
 ```
 
-The tests without a database server take about three minutes. Tests that need a running PostgreSQL, MySQL or MariaDB server
+The tests without a database server take about 15 minutes on a laptop. While you work, run only the file that belongs to your change
+(`python -m pytest tests/test_totals.py`). Tests that need a running PostgreSQL, MySQL or MariaDB server
 (`tests/test_databases.py`, `tests/test_sampling.py`), SQL Server (`tests/test_sqlserver.py`) or Oracle
 (`tests/test_oracle.py`) are skipped with a message when no server is available. CI
 runs them against service containers and sets `RP_TEST_REQUIRE_SERVERS=1`, so a missing server fails instead.
@@ -120,6 +121,16 @@ It plants errors in copies of real datasets and measures precision and recall pe
 add a rule for one dataset, and never open the held-out datasets to see what went wrong. Run it after any change to a
 check. The datasets go into `realdata/`; where they come from is listed in `docs/accuracy.md`.
 
+## Planted mistakes, one at a time
+
+```
+python scripts/planted_errors.py                   # about 4 minutes; 1/3, 2/3 and 3/3 can run at the same time
+python scripts/planted_errors.py negative_price    # one of them, with everything the report says
+```
+
+It plants 60 kinds of mistakes into a small made-up shop and looks for the line in the report that names each one. The shop without a mistake
+must give no finding. After a change, the kinds listed as found in `docs/accuracy.md` must still be found.
+
 ## Large files
 
 ```
@@ -144,28 +155,41 @@ checks that the profiler finds each one and that the files are up to date.
 |---|---|
 | `loader.py` | reads folders, CSV / Parquet, SQLite and DataFrames into an in-memory DuckDB; decides column types |
 | `messy.py` | how values are written in text files: words for empty, separators, day/month dates |
-| `filesource.py` | key lookups in the whole file, for tables read as a sample |
-| `formats.py` | JSON, JSON Lines, Excel, zip, SQL dumps and DuckDB files |
+| `filelines.py` | lines of a file that are no rows: titles, repeated names, totals, broken lines |
+| `filesource.py`, `whole.py` | key lookups in the whole file, for tables read as a sample; questions to the whole table, such as whether a column is its key |
+| `sqlitetext.py` | SQLite tables that were filled from a text file |
+| `formats.py` | JSON, JSON Lines, Excel, SQL dumps and DuckDB files |
+| `folders.py` | which tables a sub-folder or a zip file holds |
 | `dbsource.py`, `servers.py` | databases: read-only sessions, sizes, sampling, server-side lookups, password redaction |
 | `sqlserver.py`, `oracle.py` | what is different for SQL Server and Oracle |
 | `columns.py` | per-column profiles (empty values, different values, ranges, top values) |
+| `firstnames.py` | usual first names, to recognise a column with the names of people |
 | `pii.py` | finds personal data, and passwords and keys; which values are not shown (`--mask-pii`, `--no-values`) |
 | `keys.py`, `names.py` | finding keys and links, with scores, and what holds a link back; words in names |
+| `datekeys.py` | dates as keys: calendars and tables with one row per day |
+| `numberkeys.py` | numbers that cannot match by chance: far apart, with leading zeros, or days of a calendar |
+| `roles.py` | columns that say who, or name a role: `author_id`, `created_by`, `manager_id`, `parent_post_id` |
 | `composite.py` | keys and links of more than one column |
+| `parts.py` | tables that are parts or versions of one table, such as a file for each month |
 | `health.py` | orphan rows, one or many, coverage, cycles, the SQL that lists bad rows |
-| `totals.py`, `datechecks.py` | the totals check, date order checks |
-| `rules.py`, `limits.py` | rules in the data; overlapping periods and limits inside a row |
+| `totals.py`, `totalforms.py`, `totalwhy.py` | the totals check; totals of several columns, counts and averages; why a total is off |
+| `datechecks.py` | date order checks |
+| `rules.py`, `limits.py`, `relations.py` | rules in the data; overlapping periods and limits inside a row; rules between two tables |
+| `values.py`, `rowchecks.py` | values that look wrong; whole rows that do, such as copies |
 | `duplicates.py` | the same person or company entered more than once |
 | `session.py` | opens the data and finds keys and links: the part that `profile`, `explore` and `docs` share |
 | `progress.py` | the progress line |
-| `checks.py`, `sqltext.py` | your own checks; SQL written in the words of the source database |
+| `checks.py`, `conditions.py`, `sqltext.py` | your own checks; the conditions in them; SQL written in the words of the source database |
 | `result.py` | runs everything and builds the result dict (the JSON report); `Profile` |
 | `statistics.py`, `statistics_html.py`, `charts.py` | `explore`: the figures, the page, the SVG charts |
 | `dbdocs.py`, `dbdocs_html.py`, `dbdocs_md.py`, `descriptions.py` | `docs`: the folder, the HTML pages, the Markdown files, the descriptions file |
 | `notebook.py` | how results look in Jupyter |
 | `page.py` | the frame and styles that every HTML page shares |
-| `html_report.py`, `markdown.py`, `erd.py`, `exports.py`, `diff.py` | the outputs: HTML, Markdown, diagrams, DBML and data dictionary, comparisons |
+| `html_report.py`, `markdown.py`, `erd.py`, `exports.py` | the outputs: HTML, Markdown, diagrams, DBML and data dictionary |
+| `diff.py`, `rowdiff.py` | what changed between two results, and between the rows of two copies of the data |
+| `rowsout.py`, `savechecks.py`, `allpages.py` | `--rows-out`, `--save-checks` and `all` |
 | `brand.py` | every link to the maker's website, in one place |
+| `util.py` | small helpers that the modules share |
 | `config.py` | the links file |
 | `cli.py` | the command line |
 | `schema/report.schema.json` | the JSON schema (documented in `docs/json-schema.md`) |

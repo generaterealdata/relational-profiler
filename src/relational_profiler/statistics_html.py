@@ -6,7 +6,7 @@ from .brand import docs_url
 from .charts import bars, columns, grid, number, ranges, table
 from .statistics import MAX_GROUPS, share_of
 from .html_report import value_html, e
-from .page import page, tips_html
+from .page import also, found_in, page, tips_html
 from .util import n_of
 
 OPEN_TABLES = 4  # with more tables than this, they start folded
@@ -133,7 +133,7 @@ def _groups(g: dict) -> str:
 def _table(t: dict, i: int, is_open: bool) -> str:
     out = [f'<details class="table" id="t{i}" data-name="{e(t["name"].lower())}"{" open" if is_open else ""}><summary>'
            f'<span class="tname">{e(t["name"])}</span><span class="muted">{n_of(t["rows"], "row")} \u00b7 '
-           f'{n_of(len(t["columns"]), "column")}</span></summary>']
+           f'{n_of(len(t["columns"]), "column")}</span>{also(t["name"], "explore")}</summary>']
     if t["sample"]:
         out.append(f'<p class="cwarn">{e(_read_as(t))}.</p>')
     if t["same_rows"]:
@@ -141,7 +141,7 @@ def _table(t: dict, i: int, is_open: bool) -> str:
                    f'of another row.</p>')
     if not t["rows"]:
         out.append('<p class="muted">No rows, so there is nothing to draw.</p>')
-    out.append(f'<div class="cards">{"".join(_column(c) for c in t["columns"])}</div>')
+    out.append(f'<div class="cards">{"".join(_column(c, found_in(t["name"], c["name"])) for c in t["columns"])}</div>')
     if t["missing"]:
         rows = [(", ".join(f"<code>{e(c)}</code>" for c in m["columns"]), m["rows"], f"{m['rows']:,} ({share_of(m['rows'], t['rows'])})")
                 for m in t["missing"]]
@@ -183,7 +183,8 @@ def _relations(t: dict) -> str:
 ROLES = {"key": "key", "link": "link", "identifier": "ID or code"}
 
 
-def _column(c: dict) -> str:
+def _column(c: dict, found=()) -> str:
+    """found: (address, what it says) of what the report beside this page says about the column."""
     filled = c["rows"] - c["empty"]
     chips = f'<span class="chip type">{e(c["type"])}</span>' + (f'<span class="chip">{ROLES[c["role"]]}</span>' if c["role"] else "")
     facts = [f"{share_of(c['empty'], c['rows'])} empty" if c["empty"] else "never empty", f"{c['distinct']:,} different"] if c["rows"] else []
@@ -195,6 +196,7 @@ def _column(c: dict) -> str:
     elif c["personal"]:
         hidden = ": no values and no charts" if c["hidden"] else ""
         out.append(f'<p class="cwarn">Looks like personal data ({e(c["personal"])}){hidden}.</p>')
+    out += [f'<p class="cwarn">{e(said)} <a href="{e(to)}">rows and SQL \u2192</a></p>' for to, said in found]
     out += [f'<p class="remark">{e(x)}.</p>' for x in c["notes"]]
     if c["chart"]:
         kind = c["chart"]["kind"]

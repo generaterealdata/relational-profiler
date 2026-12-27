@@ -14,6 +14,7 @@ htmlcov/
 
 # Outputs of local runs (reports can hold data values)
 relational-profiler-demo/
+relational-profiler-pages/
 report.html
 explore.html
 changes.html

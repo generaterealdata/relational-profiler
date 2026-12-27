@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 
-from .servers import (BATCH, FIRST_ROWS, TUPLE_BATCH, ColumnDef, Rel, Server, TimeUp, driver, only_select, plain, within)
+from .servers import (BATCH, FIRST_ROWS, TOO_SMALL, TUPLE_BATCH, ColumnDef, Rel, Server, TimeUp, driver, only_select, plain, with_names, within)
 
 SETUP = ("SET LOCK_TIMEOUT 10000",  # a table being altered: give up after 10 seconds instead of queueing
          "SET DEADLOCK_PRIORITY LOW")  # in a deadlock, this session is the one that is stopped
@@ -152,14 +152,20 @@ class SQLServer(Server):
             parts.append(f"{how.format(q)} AS {q}" if how else q)
         return ", ".join(parts)
 
-    def _rows(self, sql: str):
+    def _rows(self, sql: str, names: list | None = None):
+        """The rows in batches. names: is filled with the names of the columns."""
         cur = self.con.cursor()
         try:
             cur.execute(only_select(sql))
+            if names is not None:
+                names += [d[0] for d in cur.description]
             while rows := cur.fetchmany(BATCH):  # rows are taken from the network as they are asked for
                 yield rows
         finally:
             cur.close()
+
+    def query(self, sql: str, most: int):
+        return with_names(self._rows, sql, self.seconds)
 
     def stream(self, rel: Rel, limit: int | None, sample: str = ""):
         top = f"TOP ({int(limit)}) " if limit else ""
@@ -167,13 +173,15 @@ class SQLServer(Server):
 
     def random_sample(self, rel: Rel, n: int, pk: str | None):
         try:
-            clause, pct = self._paged_sample(rel, n, "TABLESAMPLE SYSTEM ({} PERCENT) REPEATABLE (42)")
+            pages = self._paged_sample(rel, n, "TABLESAMPLE SYSTEM ({} PERCENT) REPEATABLE (42)")
         except self.pymssql.Error as exc:
             if exc.args and exc.args[0] == 20003:  # out of time, not a table that cannot be sampled
                 raise
             self.recover()
-            return self.stream(rel, n), f"{FIRST_ROWS}: SQL Server cannot pick random pages of this table"
-        return self.stream(rel, n, clause), f"TABLESAMPLE SYSTEM ({pct:.3g}%): random pages of the table"
+            return None, f"{FIRST_ROWS}: SQL Server cannot pick random pages of this table"
+        if pages is None:
+            return None, TOO_SMALL
+        return self.stream(rel, n, pages[0]), f"TABLESAMPLE SYSTEM ({pages[1]:.3g}%): random pages of the table"
 
     def index_columns(self, rel: Rel) -> list[list[str]]:
         groups: dict = {}
@@ -186,7 +194,7 @@ class SQLServer(Server):
             groups.setdefault(index, []).append(col)
         return list(groups.values())
 
-    def find(self, rel: Rel, columns: list[str], tuples: list[tuple]) -> set[tuple]:
+    def find(self, rel: Rel, columns: list[str], tuples: list[tuple], twice: bool = False) -> set[tuple]:
         """The server compares, by the rules of the column, and answers with the numbers of the tuples it has."""
         same = " AND ".join(f"t.{self.ident(c)} = {_as_key(f'x.c{i}', rel.column(c).type)}" for i, c in enumerate(columns))
         row = "(%s" + ", %s" * len(columns) + ")"
@@ -195,20 +203,20 @@ class SQLServer(Server):
         for start in range(0, len(tuples), TUPLE_BATCH):
             part = tuples[start:start + TUPLE_BATCH]
             hits = self.all(f"SELECT x.i FROM (VALUES {', '.join([row] * len(part))}) x({names}) "
-                            f"WHERE EXISTS (SELECT 1 FROM {self.full_name(rel)} t WHERE {same})",
+                            f"WHERE EXISTS (SELECT 1 FROM {self.full_name(rel)} t WHERE {same}{' HAVING COUNT(*) > 1' if twice else ''})",
                             [v for i, t in enumerate(part) for v in (i, *t)])
             found |= {part[int(plain(h[0]))] for h in hits}
         return found
 
     def recover(self) -> None:
-        """A statement stopped by the time limit takes the connection with it."""
-        try:
-            self.one("SELECT 1")
-        except self.pymssql.Error:
-            self._connect()
+        """A statement stopped by the time limit takes the connection with it; there is no transaction to end."""
+        self.awake()
 
     def close(self) -> None:
-        self.con.close()
+        try:
+            self.con.close()
+        except self.errors:
+            pass
 
 
 def _type_text(base: str, length: int, precision: int, scale: int) -> str:

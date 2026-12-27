@@ -45,7 +45,7 @@ customer_id,name,email,city,zip,signup_date,segment
 44,Isla Ellis,isla.ellis44@example.com,Hoboken,07030,2025-07-08,retail
 45,Paul Abbott,paul.abbott45@example.com,Portland,04101,2025-08-14,retail
 46,Chloe Lowry,chloe.lowry46@example.com,Denver,80202,2025-09-20,trade
-47,Jack Hayes,jack.hayes47@example.com,Boston,02116,2025-10-27,trade
+47,Jack Hayes,jack.hayes47@example.com,Boston,02116,1900-01-01,trade
 48,Quinn Dalton,quinn.dalton48@example.com,Newark,07102,2025-12-03,retail
 49,Dan Osborne,dan.osborne49@example.com,Austin,78701,2025-01-14,trade
 50,Kara Keller,kara.keller50@example.com,Boston,02139,2025-02-20,trade

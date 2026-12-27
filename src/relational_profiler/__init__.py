@@ -1,12 +1,13 @@
 """relational-profiler: understand a whole database, not one table.
 
-profile() finds problems, explore() shows charts and statistics, write_docs() writes documentation. All take the same inputs.
+profile() finds problems, explore() shows charts and statistics, write_docs() writes documentation, write_all() all of them as pages
+that are linked, and compare() says what changed from one state of the data to the next. All take the same inputs.
 The package describes data; it never generates data and makes no masked copies of it. Nothing is sent anywhere.
 """
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
-__all__ = ["__version__", "explore", "profile", "write_docs"]
+__all__ = ["__version__", "compare", "explore", "profile", "write_all", "write_docs"]
 
 
 def profile(path, **options):
@@ -29,6 +30,28 @@ def explore(path, **options):
     from .statistics import explore as _explore
 
     return _explore(path, **options)
+
+
+def compare(old, new, **options):
+    """What changed from one state of the data to the next: problems, rows, tables, columns, keys and links.
+
+    old and new are anything that profile() takes, or reports of earlier runs (report.json). See `relational_profiler.diff.compare` for
+    the options. Returns an object with `.data`, `.failures()`, `.write_html()` and more.
+    """
+    from .diff import compare as _compare
+
+    return _compare(old, new, **options)
+
+
+def write_all(path, out_dir="relational-profiler-pages", **options):
+    """The problems, the charts and the documentation as pages in one folder that link to each other; run it again, and one more
+    page says what changed since the last time.
+
+    Takes the same inputs as profile(). See `relational_profiler.allpages.write_all` for the options.
+    """
+    from .allpages import write_all as _write_all
+
+    return _write_all(path, out_dir, **options)
 
 
 def write_docs(path, out_dir="database-docs", **options):

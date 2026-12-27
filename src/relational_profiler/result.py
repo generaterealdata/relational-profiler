@@ -13,50 +13,70 @@ from pathlib import Path
 
 from . import __version__
 from .checks import CHECK_STATUSES, names_text, parse_checks, run_checks
+from .conditions import used_as_text
 from .datechecks import parse_date_spec, run_date_checks
 from .duplicates import NOT_SEARCHED, find_duplicates
 from .health import NO_ROWS, columns_shown, find_cycles, graph_summary, orphan_rows_query
 from .keys import ACCEPTED_STATUSES, DEFAULT_MIN_SCORE, STATUSES, Link
 from .loader import Database, InputError, as_text, qi, ql
+from .names import GENERIC_FOLDER_NAMES
 from .notebook import Shown, counted
+from .parts import notes as notes_on_parts
+from .parts import rows_elsewhere, said_of
 from .pii import counts as pii_counts
 from .pii import is_secret, values_hidden
+from .rowsout import refuse_folder, write_rows
 from .rules import run_rules
 from .session import LINK_TABLE_PREFIX, ReadHow, Session, config_for, open_data
+from .rowchecks import find_copies
+from .sqlitetext import convert_all
+from .savechecks import refuse_existing
+from .savechecks import save_checks as write_checks
 from .totals import DEFAULT_TOLERANCE, TotalsSpec, parse_total_spec, parse_where, run_totals
 from .util import DATABASES, n_of, percent, personal_notice
+from .values import run_value_checks
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 TOOL_URL = "https://github.com/generaterealdata/relational-profiler"
-FAIL_ON_CHOICES = ("orphans", "totals", "not-checked", "dates", "pii", "rules", "duplicates", "checks")
+FAIL_ON_CHOICES = ("orphans", "totals", "not-checked", "dates", "pii", "rules", "duplicates", "values", "keys", "checks")
 # the finding kinds each --fail-on choice fails on
 FAIL_ON_KINDS = {"orphans": ("orphans",), "totals": ("totals",), "not-checked": ("not_checked",),
                  "dates": ("dates",), "pii": ("pii",), "rules": ("rule",),
-                 "duplicates": ("duplicates",), "checks": ("check",)}
+                 "duplicates": ("duplicates",), "values": ("values", "lines"), "keys": ("repeated_key", "declared_key_broken"),
+                 "checks": ("check",)}
 ROWS_IN_MESSAGE = 5
-QUICK_LEAVES_OUT = ("totals", "dates", "rules", "duplicates", "checks")
-STRUCTURE_ONLY = ("Only the structure could be read: no table has any rows. Orphans, totals, dates, rules and duplicates "
+SAID_ONE_BY_ONE = 3  # what was skipped for one reason: more than this in one sentence (the report lists all of them)
+QUICK_LEAVES_OUT = ("totals", "dates", "rules", "duplicates", "values", "checks")
+STRUCTURE_ONLY = ("Only the structure could be read: no table has any rows. Orphans, totals, dates, rules, duplicates and values "
                   "were not checked: no rows. Types, keys and links are the declared ones")
+
+
+def _listed(x) -> list:
+    """What was given as a list, or one of them as it is."""
+    return [x] if isinstance(x, (str, TotalsSpec)) else list(x or [])
 
 
 def profile(
     path: str | os.PathLike,
     *,
     min_score: float | None = None,
-    totals: list[str | TotalsSpec] | None = None,
-    where: dict[str, str] | list[str] | None = None,
+    totals: str | TotalsSpec | list[str | TotalsSpec] | None = None,
+    where: str | dict[str, str] | list[str] | None = None,
     tolerance: float | None = None,
     tolerance_pct: float | None = None,
     auto_totals: bool | None = None,
-    dates: list[str] | None = None,
+    dates: str | list[str] | None = None,
     auto_dates: bool | None = None,
     auto_rules: bool | None = None,
     auto_duplicates: bool | None = None,
-    checks: list[dict] | None = None,
+    auto_values: bool | None = None,
+    checks: dict | list[dict] | None = None,
     include_values: bool = True,
     mask_pii: bool = False,
     tips: bool = True,
     orphans_out: str | os.PathLike | None = None,
+    rows_out: str | os.PathLike | None = None,
+    save_checks: str | os.PathLike | None = None,
     name: str | None = None,
     config: str | os.PathLike | bool | None = None,
     schema: str | list[str] | None = None,
@@ -68,6 +88,7 @@ def profile(
     timeout: float | None = None,
     progress=None,
     generated_at: str | None = None,
+    _also=None,  # for allpages.py and diff.py: (step, function), called with the Session while the data is open
 ) -> Profile:
     """Profile a folder of CSV/Parquet files, a single file, a SQLite file, or a PostgreSQL, MySQL,
     MariaDB, SQL Server or Oracle database given as a URL (postgresql://user:password@host/dbname, sqlserver://...).
@@ -78,7 +99,8 @@ def profile(
     when named with config=.
 
     min_score: links found from the data need at least this score (0..1) to be taken as links (default 0.6).
-    totals: extra totals checks, as "parent_table.column=child_table.column" strings or TotalsSpec objects.
+    totals: extra totals checks, as "parent_table.column=child_table.column" strings or TotalsSpec objects. Here and in dates,
+        where and checks, one can be given as it is, several as a list.
     where: row filters for the totals check, {"orders": "status <> 'cancelled'"} or ["orders: status <> ..."].
     tolerance / tolerance_pct: a total matches when |gap| <= max(tolerance, tolerance_pct% of the parent value)
         (defaults 0.01 and 0).
@@ -87,6 +109,8 @@ def profile(
     auto_dates: also check date pairs found by name and type (an order before its customer signed up) (default True).
     auto_rules: look for rules inside the data (one column decides another, derived columns, ...) (default True).
     auto_duplicates: look for the same person or company entered more than once (default True).
+    auto_values: look for values and rows that look wrong (stand-ins for "not known", broken letters, one word in two
+        spellings, numbers far from all others, copies of rows, ...) (default True).
     checks: your own checks, written as in the links file and added to the ones there:
         [{"never_empty": "orders.customer_id"}, {"between": "orders.total", "min": 0, "allow": "1%"}].
     tips: False leaves the tips out of the report (at most two links to GenerateRealData that fit what was found:
@@ -97,6 +121,10 @@ def profile(
         worst rows) out of the result, personal or not.
     orphans_out: a folder; one CSV file per link with orphans is written there, holding the full offending rows, personal
         data included (only passwords and keys are blanked).
+    rows_out: a folder; the rows behind each finding are written there as CSV files, with a list of all findings (findings.csv).
+        The files of an earlier run in that folder are replaced. Personal data is in them, unless mask_pii is set.
+    save_checks: a new YAML file; what holds in the data today is written there (links, totals, date orders, keys, columns
+        that are never empty, lists of codes), to check newer data with: profile(newer, config=that_file).
     name: the report title; by default the folder or file name (the parent folder's name for `csv`, `data`, ...).
     config: the links file. None (default): use `relational-profiler.yml` beside the data when there is one;
         a path: use that file; False: use none. Arguments given here win over the file's settings and filters.
@@ -111,7 +139,7 @@ def profile(
         random rows (files).
     quick: a first look, much faster on large data: at most 100,000 random rows of each table (sample sets another
         number), and only columns, keys, links, orphans and personal data. Links are still checked against every key.
-        Totals, dates, rules, duplicates and your own checks are not run, and every output says so.
+        Totals, dates, rules, duplicates, values and your own checks are not run, and every output says so.
     full: read tables above max_rows in full. Without sample or full, a table whose estimated size is above
         max_rows (default 5,000,000) stops the run with an InputError that says so.
     timeout: seconds per statement (default 60).
@@ -131,15 +159,26 @@ def profile(
     auto_dates = pick(auto_dates, "auto_dates", True)
     auto_rules = pick(auto_rules, "auto_rules", True)
     auto_duplicates = pick(auto_duplicates, "auto_duplicates", True)
-    if quick and (totals or dates or checks):
-        raise InputError("--quick does not run totals, dates or your own checks: leave one of them out")
-    own = (cfg.checks if cfg else []) + parse_checks(checks)
+    auto_values = pick(auto_values, "auto_values", True)
+    if quick and (totals or dates or checks or save_checks is not None):
+        raise InputError("--quick does not run totals, dates or your own checks: leave one of them out" if save_checks is None else
+                         "--quick reads part of the data, which is not enough to say what holds: leave out --quick or --save-checks")
+    if save_checks is not None:
+        refuse_existing(save_checks)
+    if rows_out is not None:
+        if quick or sample is not None:
+            raise InputError("--rows-out lists the rows behind each finding, so every row must be read: leave out "
+                             f"{'--quick' if quick else '--sample'} or --rows-out")
+        if not include_values:
+            raise InputError("--no-values writes no value and --rows-out writes whole rows: leave one of them out")
+        refuse_folder(rows_out, path)
+    own = (cfg.checks if cfg else []) + parse_checks([checks] if isinstance(checks, dict) else checks)
     date_specs = []
     for text, tol in (cfg.dates if cfg else []):
         ds = parse_date_spec(text)
         ds.tolerance_days = tol
         date_specs.append(ds)
-    date_specs += [parse_date_spec(x) for x in (dates or [])]
+    date_specs += [parse_date_spec(x) for x in _listed(dates)]
     if not 0 <= min_score <= 1:
         raise InputError("min_score must be between 0 and 1")
     if tolerance < 0 or tolerance_pct < 0:
@@ -149,17 +188,18 @@ def profile(
         s = parse_total_spec(r.text)
         s.origin, s.tolerance, s.tolerance_pct, s.where = "config", r.tolerance, r.tolerance_pct, r.where or None
         specs.append(s)
-    specs += [parse_total_spec(s) if isinstance(s, str) else s for s in (totals or [])]
-    if isinstance(where, list):
-        where = dict(parse_where(w) for w in where)
+    specs += [parse_total_spec(s) if isinstance(s, str) else s for s in _listed(totals)]
+    if where and not isinstance(where, dict):
+        where = dict(parse_where(w) for w in _listed(where))
     where = {**(cfg.where if cfg else {}), **(where or {})}
 
     steps = ["read", "columns", "links", "orphans"]
     if not quick:
-        steps += ["totals", "dates"] + ["rules"] * auto_rules + ["duplicates"] * auto_duplicates + ["checks"] * bool(own)
+        steps += ["totals", "dates"] + ["rules"] * auto_rules + ["duplicates"] * auto_duplicates + ["values"] * auto_values + ["checks"] * bool(own)
+    steps += ["files"] * (rows_out is not None) + ([_also[0]] if _also else [])
     said = [*where.values(), *names_text(own), *(x for s in specs for x in (s.where or {}).values())]
     mentioned = {w.strip('"').lower() for x in said for w in [x, *re.findall(r'"[^"]+"|\w+', x)]}
-    how = ReadHow(schema, sample, sample_method, full, quick, max_rows, timeout, mentioned)
+    how = ReadHow(schema, sample, sample_method, full, quick, max_rows, timeout, mentioned, used_as_text(said))
     with open_data(path, how, cfg, steps, progress=progress, name=name, min_score=min_score,
                    include_values=include_values, mask_pii=mask_pii) as s:
         db, links, chosen = s.db, s.links, s.chosen
@@ -168,6 +208,7 @@ def profile(
         totals_res, date_res, rules_res, dup_res, own_res = [], [], None, None, None
         if not quick:
             s.steps.start("totals")
+            find_copies(db)
             totals_res = run_totals(db, links, specs, where, tolerance, tolerance_pct, auto_totals, include_values)
             s.steps.start("dates")
             date_res = run_date_checks(db, links, date_specs, auto_dates, include_values, chosen, hidden=db.hidden)
@@ -180,9 +221,13 @@ def profile(
                 s.steps.start("duplicates")
                 dup_res = find_duplicates(db, chosen, include_values, db.hidden,
                                           ignore=cfg.duplicates_ignore if cfg else None, mask_pii=mask_pii, links=links)
-            if own:
-                s.steps.start("checks")
-                own_res = run_checks(db, own, chosen, s.composite, include_values)
+        if auto_values and not quick:
+            s.steps.start("values")
+        values_res = run_value_checks(db, s.keys, links, chosen, include_values, db.hidden, ignore=cfg.values_ignore if cfg else None,
+                                      auto=auto_values and not quick, today=_day_of(generated_at))
+        if own and not quick:
+            s.steps.start("checks")
+            own_res = run_checks(db, own, chosen, s.composite, include_values)
         settings = {
             "min_score": min_score,
             "tolerance": tolerance,
@@ -191,6 +236,7 @@ def profile(
             "auto_totals": auto_totals,
             "auto_rules": auto_rules,
             "auto_duplicates": auto_duplicates,
+            "auto_values": auto_values,
             "include_values": include_values,
             "mask_pii": mask_pii,
             "tips": tips,
@@ -200,12 +246,23 @@ def profile(
         if rules_res is not None:
             _add_rules(data, rules_res)
         _add_duplicates(data, dup_res)
+        _add_values(data, values_res)
         _add_personal_data(data, s, names_fail=bool(cfg and cfg.pii_names_fail))
         _add_own_checks(data, own_res)
         _add_notices(data, s.sample, quick, bool(own))
+        convert_all(data, db.tables, db.exactly)
+        saved = write_checks(s, data, save_checks) if save_checks is not None else None
+        rows = None
+        if rows_out is not None:
+            s.steps.start("files")
+            rows = write_rows(s, data, rows_out)
+        if _also:
+            s.steps.start(_also[0])
+            _also[1](s)
     p = Profile(data)
     p.orphan_files = orphan_files
     p.orphan_files_personal = personal_in_files
+    p.saved_checks, p.saved_rows = saved, rows
     p.step_seconds = s.steps.seconds
     return p
 
@@ -303,8 +360,35 @@ def _add_duplicates(data: dict, dups: list[dict] | None) -> None:
                           "rows": r["duplicate_rows"], "message": f"{r['table']}: {r['summary']}"})
     _add_findings(data, found)
     s = data["summary"]
-    s["duplicate_groups"] = sum(sum(1 for g in r["groups"] if g["confidence"] == "high") for r in dups)
+    s["duplicate_groups"] = sum(r.pop("high_groups") for r in dups)
     s["duplicate_rows"] = sum(r["duplicate_rows"] for r in dups)
+
+
+def _day_of(generated_at: str | None) -> _dt.date | None:
+    """The day of the report: what "in the future" means in it."""
+    try:
+        return _dt.date.fromisoformat((generated_at or "")[:10])
+    except ValueError:
+        return None
+
+
+def _add_values(data: dict, found: list[dict]) -> None:
+    """Values and rows that look wrong (values.py, rowchecks.py). The certain ones are findings of kind "values" (warnings; they
+    fail --fail-on values), the others are listed in their section only. A key that rows share is a finding of its own kind
+    (--fail-on keys), and a problem when a link points at it: nobody can say which of the rows is meant."""
+    parents = {(l["parent"]["table"], c) for l in data["links"] if l["status"] in ACCEPTED_STATUSES for c in l["parent"]["columns"]}
+    data["value_checks"], findings = found, []
+    for r in found:
+        if r["confidence"] != "high":
+            continue
+        key = r["kind"] == "repeated_key"
+        where = f"{r['table']}.{r['columns'][0]}" if len(r["columns"]) == 1 or r["id"].startswith(f"{r['table']}.") else r["table"]
+        findings.append({"severity": "problem" if key and (r["table"], r["columns"][0]) in parents else "warning", "kind": "repeated_key" if key else "values",
+                         "table": r["table"], "rule": r["id"], "rows": r["exceptions"], "message": f"{where}: {r['summary']}"})
+    _add_findings(data, findings)
+    s = data["summary"]
+    s["value_checks"] = sum(1 for r in found if r["confidence"] == "high")
+    s["value_checks_possible"] = len(found) - s["value_checks"]
 
 
 IDENTITY_KINDS = ("email", "phone", "address", "national_id", "card_number", "date_of_birth")
@@ -357,11 +441,11 @@ def _add_date_checks(data: dict, date_res: list[dict]) -> None:
     data["date_checks"], found = date_res, []
     for r in date_res:
         if r["violations"] and r["likely_meaning_differs"]:
-            # most rows break it: the column probably means something else (the day a row was imported)
+            why = "Most rows break this order, so" if 2 * r["violations"] > r["rows_compared"] else "So many rows break this order that"
             found.append({
                 "severity": "note", "kind": "dates_meaning", "table": r["later"]["table"], "check": r["id"],
-                "rows": r["violations"], "message": f"{r['id']}: {r['summary']}. Most rows break this order, so one of "
-                f"the two dates probably means something else (such as the day the row was imported)"})
+                "rows": r["violations"], "message": f"{r['id']}: {r['summary']}. {why} one of the two dates probably means something else "
+                                                    f"(such as the day the row was imported)"})
         elif r["violations"]:
             found.append({"severity": "warning", "kind": "dates", "message": f"{r['id']}: {r['summary']}",
                                      "table": r["later"]["table"], "check": r["id"], "rows": r["violations"]})
@@ -372,7 +456,7 @@ def _add_date_checks(data: dict, date_res: list[dict]) -> None:
 
 
 def _file_part(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._") or "x"
+    return re.sub(r"[^\w.-]+", "_", name).strip("._") or "x"
 
 
 def _personal_in(s: Session) -> list[str]:
@@ -399,8 +483,11 @@ def write_orphan_files(db: Database, links: list[Link], folder) -> list[Path]:
         if not l.accepted or not l.health or not l.health["orphans"]["rows"]:
             continue
         name = (f"{_file_part(l.child_table)}.{_file_part(l.child_column)}__"
-                f"{_file_part(l.parent_table)}.{_file_part(l.parent_column)}.csv")
-        target = out_dir / name
+                f"{_file_part(l.parent_table)}.{_file_part(l.parent_column)}")
+        target, n = out_dir / f"{name}.csv", 1
+        while target in written:  # "a b" and "a-b"
+            n += 1
+            target = out_dir / f"{name}_{n}.csv"
         order = l.health["orphans"].get("child_key") or (l.child_columns[0] if l.composite else l.child_column)
         k = f"t.{qi(order)}"
         if l.composite:
@@ -409,9 +496,8 @@ def write_orphan_files(db: Database, links: list[Link], folder) -> list[Path]:
             query = missing_rows_query(db, l)
         else:
             query = orphan_rows_query(db, l)
-        missing = None if l.composite else getattr(l, "server_missing", None)
-        if missing is not None:  # the parent was sampled: only the values the server did not find are orphans
-            fill(db.con, "__rp_out", missing)
+        if l.missing is not None and not l.composite:  # the parent was sampled, or has other parts: the values that are nowhere
+            fill(db.con, "__rp_out", l.missing)
             ct = db.table(l.child_table)
             value = as_text(ct.column(l.child_column), db.table(l.parent_table).column(l.parent_column))("t.")
             query = f"SELECT t.* FROM {ct.sql} t WHERE {value} IN (SELECT v FROM __rp_out)"
@@ -468,7 +554,7 @@ def _link_dict(l: Link) -> dict:
 
 
 
-def _findings(db: Database, tables: list[dict], links: list[Link], cycles, totals_res) -> list[dict]:
+def _findings(db: Database, tables: list[dict], links: list[Link], cycles, totals_res, chosen: dict) -> list[dict]:
     out = []
     for l in links:
         if not l.accepted or not l.health:
@@ -489,7 +575,7 @@ def _findings(db: Database, tables: list[dict], links: list[Link], cycles, total
             one = o["rows"] == 1
             msg = (f"{l.child_table}.{l.child_column}: {o['rows']:,} {'row' if one else 'rows'} "
                    f"({percent(o['share'])} of those with a value) {'has' if one else 'have'} no match in "
-                   f"{l.parent_table}.{l.parent_column}")
+                   f"{l.parent_table}.{l.parent_column}" + (f", nor in {said_of(o['in_other_parts']['tables'])}" if o.get("in_other_parts") else ""))
             cs = db.table(l.child_table).sampled
             if cs:
                 how = "a random" if cs.get("method") == "random" else "the first"
@@ -520,7 +606,11 @@ def _findings(db: Database, tables: list[dict], links: list[Link], cycles, total
                         "message": f"{sp:,} {'row' if sp == 1 else 'rows'} of {l.child_table} "
                                    f"{'points at itself' if sp == 1 else 'point at themselves'} "
                                    f"through {l.child_column}"})
+    out += rows_elsewhere(links)
     for t in tables:
+        for x in t["lines"]:
+            out.append({"severity": x["severity"], "kind": "lines", "table": t["name"], "rule": f"{t['name']} {x['kind']}", "rows": x["rows"],
+                        "message": f"{t['name']}: {x['message']}"})
         for w in t["warnings"]:
             sev = "problem" if w.startswith("Declared primary key") and "not unique" in w else "warning"
             kind = "declared_key_broken" if sev == "problem" else "no_key" if "has no key" in w else "table"
@@ -552,6 +642,7 @@ def _findings(db: Database, tables: list[dict], links: list[Link], cycles, total
     for c in cycles:
         path = " -> ".join(c["tables"] + [c["tables"][0]])
         out.append({"severity": "note", "kind": "cycle", "message": f"tables reference each other in a cycle: {path}"})
+    out += notes_on_parts(db, chosen)
     poss = [l for l in links if l.status == "possible"]
     if poss:
         out.append({"severity": "note", "kind": "possible_links",
@@ -562,8 +653,18 @@ def _findings(db: Database, tables: list[dict], links: list[Link], cycles, total
         out.append({"severity": "note", "kind": "no_declared_links",
                     "message": f"The database declares no foreign keys; {'all ' if found > 1 else ''}{found} "
                                f"link{'s were' if found != 1 else ' was'} found from the data alone"})
+    unread: dict[str, list[str]] = {}
+    left: dict[str, list[str]] = {}
     for s in db.skipped:
-        out.append({"severity": "note", "kind": "skipped", "message": f"skipped {s['file']}: {s['reason']}"})
+        (unread.setdefault(s["file"], []).append(s["reason"]) if s.get("failed") else left.setdefault(s["reason"], []).append(s["file"]))
+    for why, files in left.items():
+        said = [f"skipped {f}: {why}" for f in files] if len(files) <= SAID_ONE_BY_ONE else [
+            f"skipped {len(files)}: {', '.join(files[:SAID_ONE_BY_ONE])}, ... Each is {why}" if why.startswith("a ") else
+            f"skipped {len(files)}: {', '.join(files[:SAID_ONE_BY_ONE])}, ... ({why})"]
+        out += [{"severity": "note", "kind": "skipped", "message": x} for x in said]
+    for file, why in unread.items():  # never looks clean, like a link that was not checked
+        out.append({"severity": "warning", "kind": "not_checked", "message": f"{file}: {why[0]}" + (
+            f" (and {len(why) - 1} more like this)" if len(why) > 1 else "") + ". What could not be read was not checked"})
     for w in db.notes:
         out.append({"severity": "note", "kind": "input", "message": w})
     for w in db.warnings:
@@ -593,10 +694,6 @@ def _declared_vs_found(db: Database, links: list[Link]) -> dict | None:
                                for l in links if l.status == "inferred"],
         "configured": [l.id for l in links if l.status == "configured"],
     }
-
-
-GENERIC_FOLDER_NAMES = {"csv", "csvs", "data", "dataset", "export", "exports", "output", "outputs", "out", "files",
-                        "tables", "dump", "dumps", "raw", "parquet", "input", "inputs", "extract", "tmp", "temp"}
 
 
 def source_info(s: Session) -> dict:
@@ -659,12 +756,13 @@ def _assemble(s: Session, totals_res: list[dict], settings: dict, generated_at: 
             "warnings": list(t.warnings),
             "estimated_rows": t.estimated_rows,
             "sample": t.sampled,
+            "lines": [x.as_dict(s.include_values) for x in t.lines],
         })
     link_dicts = [_link_dict(l) for l in links]
     acc = [l for l in links if l.accepted]
     declared_vs_found = _declared_vs_found(db, links)
     count = {s: sum(1 for l in links if l.status == s) for s in STATUSES}
-    findings = _findings(db, tables, links, cycles, totals_res)
+    findings = _findings(db, tables, links, cycles, totals_res, s.chosen)
     summary = {
         "tables": len(tables),
         "columns": sum(t["column_count"] for t in tables),
@@ -726,6 +824,14 @@ def refuse_quick(fail_on: list[str], quick) -> None:
                          f"{', '.join(c for c in FAIL_ON_CHOICES if c not in QUICK_LEAVES_OUT)}")
 
 
+def not_looked_for(d: dict) -> list[str]:
+    """The --fail-on choices that a run says nothing about: they were switched off, or the version that ran did not know them."""
+    settings = d.get("settings") or {}
+    return [choice for choice, part, setting in (("rules", "rules", "auto_rules"), ("duplicates", "duplicates", "auto_duplicates"),
+                                                 ("values", "value_checks", "auto_values"), ("keys", "value_checks", None))
+            if part not in d or settings.get(setting) is False]
+
+
 def _issue_key(f: dict) -> str:
     """What identifies a problem from one run to the next: the link or the totals check, not the counts."""
     return f"{f['kind']}: {f.get('link') or f.get('check') or f.get('rule') or f['message']}"
@@ -742,6 +848,8 @@ class Profile(Shown):
         self.data = data
         self.orphan_files: list[Path] = []
         self.orphan_files_personal: list[str] = []  # table.column of the personal data in those files
+        self.saved_rows: dict | None = None  # with rows_out: the folder, its files, and the personal data in them
+        self.saved_checks: dict | None = None  # with save_checks: the file, and how many links, totals, dates, rules and checks it holds
         self.step_seconds: dict[str, float] = {}  # how long each step of the run took
 
     @classmethod

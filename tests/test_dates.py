@@ -152,3 +152,36 @@ def test_an_order_that_most_rows_break_is_a_note(folder):
     assert r["violations"] == 90 and r["likely_meaning_differs"]
     assert [f["severity"] for f in p.data["findings"] if f["kind"] == "dates_meaning"] == ["note"]
     assert p.failures(["dates"]) == []
+
+
+def pair(folder, n: int, early: int, **more):
+    """n orders, of which `early` are older than their customer."""
+    write_csv(folder, "customers", ["customer_id", "created_at"], [[str(i), "2025-06-01"] for i in range(1, 31)])
+    write_csv(folder, "orders", ["order_id", "customer_id", "order_date"],
+              [[str(i), str(i % 30 + 1), "2024-03-01" if i <= early else "2025-07-01"] for i in range(1, n + 1)])
+    p = profile(folder, **more)
+    [r] = p.data["date_checks"]
+    assert r["violations"] == early
+    return p, r
+
+
+def test_an_order_that_many_rows_break_is_a_note_too(folder, capsys):
+    """Dates made at random are out of order in about half of the rows."""
+    for n, early, meaning in ((100, 45, True), (100, 26, True), (100, 25, False), (100, 3, False), (10, 4, False), (30, 9, False), (10, 6, True)):
+        p, r = pair(folder, n, early)
+        assert r["likely_meaning_differs"] == meaning, (n, early)
+        assert {f["kind"] for f in p.data["findings"] if f.get("check") == r["id"]} == {"dates_meaning" if meaning else "dates"}
+        assert bool(p.failures(["dates"])) != meaning
+        [said] = [f["message"] for f in p.data["findings"] if f.get("check") == r["id"]]
+        assert ("So many rows break this order that one of the two" in said) == (meaning and 2 * early <= n)
+        assert ("Most rows break this order, so one of the two" in said) == (meaning and 2 * early > n)
+    main(["profile", str(folder), "--print-only"])
+    assert "Dates: 1 check, 0 out of order; in 1 more pair one of the dates probably means something else" in capsys.readouterr().out
+    page, text = p.html(), p.markdown()
+    assert "One of the two dates probably means something else" in page and "- out of order: `orders.order_date" not in text and "- note: orders.order_date" in text
+
+
+def test_an_order_that_somebody_asked_for_is_never_a_note(folder, tmp_path):
+    (tmp_path / "links.yml").write_text("version: 1\ndates:\n  - orders.order_date >= customers.created_at\n", "utf-8")
+    p, r = pair(folder, 100, 80, config=str(tmp_path / "links.yml"))
+    assert r["origin"] == "config" and not r["likely_meaning_differs"] and len(p.failures(["dates"])) == 1

@@ -28,7 +28,7 @@ def test_quick_reads_a_sample_and_checks_links_against_the_full_key(shop):
     p = profile(shop, quick=True, sample=200)
     d = p.data
     assert d["quick"] == {"rows_per_table": 200, "tables_sampled": 3,
-                          "checks_not_run": ["totals", "dates", "rules", "duplicates"]}
+                          "checks_not_run": ["totals", "dates", "rules", "duplicates", "values"]}
     assert all(t["sample"]["method"] == "random" and t["rows"] == 200 for t in d["tables"])
     ids = {l["id"] for l in p.accepted_links}
     assert ids == {"orders.customer_id -> customers.customer_id", "order_items.order_id -> orders.order_id"}
@@ -50,11 +50,11 @@ def test_every_output_says_it_was_a_quick_look(shop, tmp_path, capsys):
                  str(out / "r.dbml"), "--dictionary", str(out / "d.md")]) == 0
     text = capsys.readouterr().out
     say = "Quick look: part of the data was read"
-    assert say in text and "4 checks were not run (totals, dates, rules, duplicates)" in text
+    assert say in text and "5 checks were not run (totals, dates, rules, duplicates, values)" in text
     for name in ("r.html", "r.json", "r.md", "r.mmd", "r.dbml", "d.md"):
         assert say in (out / name).read_text("utf-8"), name
     page = (out / "r.html").read_text("utf-8")
-    assert page.count("not checked: quick look") == 4 and 'id="totals"' not in page and 'id="rules"' not in page
+    assert page.count("not checked: quick look") == 5 and 'id="totals"' not in page and 'id="rules"' not in page
     assert "every link resolves" not in page and "none in the rows that were read" in page
     assert "Orphans: none in the rows that were read" in text and "all links resolve" not in (out / "r.md").read_text("utf-8")
     assert json.loads((out / "r.json").read_text("utf-8"))["notices"][0].startswith("Quick look")
@@ -84,7 +84,7 @@ def test_quick_is_not_compared_with_other_runs(shop, tmp_path, capsys):
 
 def test_quick_on_small_tables_and_dataframes(shop):
     d = profile(shop, quick=True).data  # fewer than 100,000 rows: everything was read
-    assert d["quick"]["tables_sampled"] == 0 and "every row was read, 4 checks were not run" in d["notices"][0]
+    assert d["quick"]["tables_sampled"] == 0 and "every row was read, 5 checks were not run" in d["notices"][0]
     pd = pytest.importorskip("pandas")
     d = profile({"a": pd.DataFrame({"a_id": [1, 2, 3]})}, quick=True).data
     assert d["quick"]["rows_per_table"] is None and "every row was read" in d["notices"][0]

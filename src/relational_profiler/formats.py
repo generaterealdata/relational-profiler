@@ -9,8 +9,8 @@ small parser below, DuckDB files with DuckDB itself, and Excel with openpyxl (an
   parent's `id` or `<name>_id` field, or else its position in the file (`_row`). Arrays of plain values are kept
   as JSON text.
 - JSON Lines (.jsonl, .ndjson): one object per line.
-- Excel (.xlsx): one table per sheet, the first row holds the column names; formulas are read as their last
-  computed values.
+- Excel (.xlsx): one table per sheet. The first row holds the column names, or the first one below a title and empty rows;
+  formulas are read as their last computed values.
 - zip: every CSV or Parquet file inside is one table.
 - SQL dumps (.sql): CREATE TABLE and INSERT statements (and PostgreSQL COPY ... FROM stdin blocks); declared
   primary and foreign keys are read from the CREATE TABLE statements. Nothing in the file is run.
@@ -24,11 +24,12 @@ import gzip
 import json
 import re
 import unicodedata
-import zipfile
+from itertools import chain, islice
 from pathlib import Path
 
 import duckdb
 
+from . import filelines
 from .loader import (CSV_EXTS, PARQUET_EXTS, Database, DeclaredFK, InputError, Table, affinity_hint, csv_cell,
                      short_error, plain_csv, ql, qi, stop_if_full, table_from_text, table_from_typed)
 from .util import n_of
@@ -41,6 +42,10 @@ ZIP_EXTS = (".zip",)
 SQL_EXTS = (".sql", ".sql.gz")
 DUCKDB_EXTS = (".duckdb", ".ddb")
 MAX_DEPTH = 4  # child tables of child tables...
+
+
+class NothingInIt(InputError):
+    """A file that holds no data, or no data of the user's: nothing is missing from the report without it."""
 
 
 def is_duckdb_file(path: Path) -> bool:
@@ -70,7 +75,9 @@ def unique_table_name(db: Database, name: str, source: str) -> str:
         db.warnings.append(f"Two tables are named '{name}'; the one from {source} is shown as '{final}'.")
     return final
 
-def _unique_names(names: list) -> list[str]:
+
+def unique_names(names: list) -> list[str]:
+    """Column names for a line of a file: an empty one becomes column_3, a second "id" id_2."""
     out, seen = [], {}
     for i, n in enumerate(names):
         n = "" if n is None else str(n).strip()
@@ -211,7 +218,7 @@ def read_json_file(path: Path, stem: str, lines: bool) -> _JsonTables:
                     except json.JSONDecodeError as exc:
                         raise InputError(f"{path.name}, line {i}: not JSON ({exc.msg})") from None
             if not records:
-                raise InputError("no records in it")
+                raise NothingInIt("no records in it")
             out.add(stem, records)
             return out
         try:
@@ -220,9 +227,9 @@ def read_json_file(path: Path, stem: str, lines: bool) -> _JsonTables:
             raise InputError(f"{path.name}: not JSON (line {exc.lineno}: {exc.msg})") from None
     tool = doc.get("tool") if isinstance(doc, dict) else None
     if isinstance(tool, dict) and tool.get("name") == "relational-profiler":
-        raise InputError("a relational-profiler report, not data")
+        raise NothingInIt("a relational-profiler report, not data")
     if doc in ({}, [], None):
-        raise InputError("no records in it")
+        raise NothingInIt("no records in it")
     if isinstance(doc, list):
         out.add(stem, doc)
     elif isinstance(doc, dict) and doc and all(isinstance(v, list) and all(isinstance(x, dict) for x in v)
@@ -266,64 +273,39 @@ def add_excel(db: Database, path: Path, tmp: Path, prefix: str | None = None) ->
     try:
         sheets = wb.worksheets
         for ws in sheets:
-            rows = ws.iter_rows(values_only=True)
-            header = next(rows, None)
-            if header is None or all(v is None for v in header):
+            ws.reset_dimensions()  # some programs write a wrong size into the file
+            rows = (r for r in ws.iter_rows(values_only=True) if any(v is not None and v != "" for v in r))
+            names, data, lines = sheet_rows(rows)
+            if not names:
                 db.skipped.append({"file": f"{path.name} [{ws.title}]", "reason": "an empty sheet"})
                 continue
-            width = max(i + 1 for i, v in enumerate(header) if v is not None)
-            cols = _unique_names(list(header[:width]))
-            data = []
-            for r in rows:
-                r = list(r[:width]) + [None] * (width - len(r[:width]))
-                if any(v is not None and v != "" for v in r):
-                    data.append(r)
             if prefix is None:
                 name = ws.title
             else:
                 name = prefix if len(sheets) == 1 else f"{prefix}_{ws.title}"
-            load_rows(db, name, f"{path.name} [{ws.title}]", "excel", cols, data, tmp)
+            table = load_rows(db, name, f"{path.name} [{ws.title}]", "excel", names, data, tmp)
+            table.lines = lines + table.lines
     finally:
         wb.close()
 
 
-# ------------------------------------------------------------------ zip
-
-def add_zip(db: Database, path: Path, tmp: Path, add_file) -> None:
-    """Every CSV or Parquet file inside the zip, as one table each (named after the file inside)."""
-    from .loader import strip_ext
-
-    try:
-        zf = zipfile.ZipFile(path)
-    except zipfile.BadZipFile:
-        raise InputError(f"{path.name}: not a readable zip file") from None
-    used = {t.name.lower() for t in db.tables}
-    with zf:
-        members = sorted((m for m in zf.infolist() if not m.is_dir()), key=lambda m: m.filename.lower())
-        for i, m in enumerate(members):
-            base = m.filename.rsplit("/", 1)[-1]
-            found = strip_ext(base)
-            if base.startswith(".") or m.filename.startswith("__MACOSX/"):
-                continue
-            if not found or found[1] not in ("csv", "parquet"):
-                db.skipped.append({"file": f"{path.name}/{m.filename}", "reason": "not a CSV or Parquet file"})
-                continue
-            stem, fmt = found
-            name, k = stem, 2
-            while name.lower() in used:
-                name, k = f"{stem}_{k}", k + 1
-            used.add(name.lower())
-            out = tmp / f"zip{i}_{Path(base).name}"
-            with zf.open(m) as src, open(out, "wb") as dst:
-                while chunk := src.read(1 << 20):
-                    dst.write(chunk)
-            before = len(db.tables)
-            add_file(db, out, name, fmt, f"{path.name}/{m.filename}", tmp)
-            if fmt == "parquet" and len(db.tables) > before:  # a view over a temporary file: keep the rows instead
-                ident = db.tables[-1].ident
-                db.con.execute(f"CREATE TABLE {qi(ident + '_copy')} AS SELECT * FROM {qi(ident)}")
-                db.con.execute(f"DROP VIEW {qi(ident)}")
-                db.con.execute(f"ALTER TABLE {qi(ident + '_copy')} RENAME TO {qi(ident)}")
+def sheet_rows(rows) -> tuple[list[str], object, list]:
+    """(column names, rows, filelines.Line) of a sheet. rows: the ones that are not empty."""
+    first = list(islice(rows, filelines.PREVIEW))
+    if not first:
+        return [], [], []
+    as_text = [["" if v is None else str(v) for v in r] for r in first]
+    top, lines = filelines.find_names(first), []
+    if top == 0 and filelines.first_is_data(as_text):
+        header, data = (), first
+        lines.append(filelines.Line("no_names", 1))
+    else:
+        header, data = first[top], first[top + 1:]
+        if top:
+            lines.append(filelines.above(as_text[:top]))
+    width = max([filelines.usual_width(as_text[len(first) - len(data):])] + [i + 1 for i, v in enumerate(header) if v is not None])
+    names = unique_names(list(header[:width]) + [None] * (width - len(header)))
+    return names, (list(r[:width]) + [None] * (width - len(r)) for r in chain(data, rows)), lines
 
 
 # ------------------------------------------------------------------ DuckDB files
@@ -346,13 +328,15 @@ def load_duckdb_file(db: Database, path: Path) -> None:
         for schema, tname in tables:
             name = tname if schemas == {"main"} or schema == "main" else f"{schema}.{tname}"
             names[(schema, tname)] = name
+            if name != tname:
+                db.server_names[name] = (schema, tname)
             ident = f"t{len(db.tables)}"
             try:
                 table = table_from_typed(db, f"rp_src.{qi(schema)}.{qi(tname)}", ident, name, name, "duckdb",
                                          copy=True)
             except duckdb.Error as exc:
                 stop_if_full(exc, f"reading {name}")
-                db.skipped.append({"file": name, "reason": f"could not be read: {short_error(exc)}"})
+                db.unread(name, f"could not be read: {short_error(exc)}")
                 continue
             db.tables.append(table)
             table.comment = con.execute("SELECT comment FROM duckdb_tables() WHERE database_name = 'rp_src' AND schema_name = ? "
@@ -773,9 +757,10 @@ def read_dump(paths: list[Path]) -> tuple[_Dump, list[dict]]:
 
 def add_dump(db: Database, paths: list[Path], tmp: Path) -> None:
     dump, skipped = read_dump(paths)
-    db.skipped += skipped[:20]
+    for x in skipped[:20]:
+        db.unread(x["file"], x["reason"])
     if len(skipped) > 20:
-        db.skipped.append({"file": paths[0].name, "reason": f"{n_of(len(skipped) - 20, 'more statement')} were not read"})
+        db.unread(paths[0].name, f"{n_of(len(skipped) - 20, 'more statement')} were not read")
     source = paths[0].name if len(paths) == 1 else f"{len(paths)} .sql files"
     for t in dump.tables.values():
         for cols, parent, pcols in t["fks"]:
@@ -797,7 +782,7 @@ def add_dump(db: Database, paths: list[Path], tmp: Path) -> None:
             table = load_rows(db, t["name"], source, "sql", cols, rows(), tmp, hints=hints, declared=t["types"])
         except duckdb.Error as exc:
             stop_if_full(exc, f"reading {t['name']}")
-            db.skipped.append({"file": t["name"], "reason": f"could not be read: {short_error(exc)}"})
+            db.unread(t["name"], f"could not be read: {short_error(exc)}")
             continue
         table.declared_pk = [c for c in t["pk"] if c in cols]
         table.comment = t["comment"]
@@ -822,5 +807,5 @@ def extension_kind(filename: str) -> tuple[str, str] | None:
     return None
 
 
-__all__ = ["CSV_EXTS", "PARQUET_EXTS", "add_dump", "add_excel", "add_json", "add_zip", "extension_kind",
+__all__ = ["CSV_EXTS", "PARQUET_EXTS", "add_dump", "add_excel", "add_json", "extension_kind",
            "is_duckdb_file", "load_duckdb_file", "load_rows"]

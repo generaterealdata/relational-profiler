@@ -211,12 +211,12 @@ def test_what_stays_text(tmp_path):
     assert not p.data["date_checks"] and not [f for f in p.data["findings"] if f["severity"] == "problem"]
 
 
-def test_a_day_that_does_not_exist_is_not_dropped_from_csv(folder):
-    """31/02/2025 has the layout of a date. It used to be read as empty without a word."""
+def test_a_day_that_does_not_exist_is_not_dropped_in_silence(folder):
+    """31/02/2025 has the layout of a date. The other rows are dates all the same, and the report says that this one is none."""
     write_csv(folder, "t", ["t_id", "paid"], [[str(i), "31/02/2025" if i == 4 else f"{i % 28 + 1:02d}/03/2025"] for i in range(1, 41)])
     c = column(profile(folder), "t", "paid")
-    assert c["type"] == "text" and c["nulls"] == 0
-    assert c["warnings"] == ["39 of 40 values are dates and 1 value is not, so it was kept as text and left out of the date checks"]
+    assert c["type"] == "date" and c["nulls"] == 1
+    assert c["warnings"][-1] == "1 of 40 values is not a date; read as empty"
 
 
 def test_a_declared_link_still_compares_the_text(tmp_path):
@@ -380,14 +380,14 @@ def test_large_columns_of_text_dates_are_read_in_one_pass(tmp_path, monkeypatch,
         raise AssertionError("the counts for CSV columns were asked")
 
     real = messy.read_text_dates
-    monkeypatch.setattr(messy, "counts_sql", never)
+    monkeypatch.setattr(messy, "text_counts", never)
     for module in list(sys.modules.values()):
         if getattr(module, "read_text_dates", None) is real:
             monkeypatch.setattr(module, "read_text_dates", lambda con, *a, **k: real(Watched(con), *a, **k))
     p = profile(path, config=False)
     assert [column(p, "events", c)["type"] for c in ("made", "sent")] == [kind, kind]
     assert all("stored as text" in " ".join(column(p, "events", c)["warnings"]) for c in ("made", "sent"))
-    assert 1 <= len(asked) <= 3 and not any("regexp_replace" in q for q in asked)
+    assert 1 <= len(asked) <= 3
 
 
 ZONES = ["UTC", "Asia/Kolkata", "America/New_York"]

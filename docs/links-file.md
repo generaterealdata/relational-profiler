@@ -42,6 +42,11 @@ rules:
 duplicates:
   ignore: [test_accounts]                   # tables not searched for possible duplicates
 
+values:
+  ignore:                                   # values that look wrong and are right: a table, a column, or a name from the report
+    - products.weight
+    - orders.order_date days without rows
+
 pii:
   names: note                               # or fail: columns of people's names fail --fail-on pii
 
@@ -62,6 +67,7 @@ settings:
   auto_dates: true
   auto_rules: true
   auto_duplicates: true
+  auto_values: true
 ```
 
 Every section is optional.
@@ -71,8 +77,9 @@ Every section is optional.
   "What needs attention" and count for `--fail-on rules`. They are checked even with `--no-rules`.
 - **Options on the command line win** over the file.
 - **A name that does not exist in the data is an error** (exit code 2), so a typo cannot pass silently.
-
 - **Your own checks** have a page: [checks](checks.md).
+- **You need not start from nothing**: `--save-checks FILE.yml` writes such a file from the data, see
+  [checks from the data](checks.md#checks-from-the-data).
 
 The demo ships with a links file: it accepts `orders.sales_rep_id -> employees`, leaves cancelled orders out of the
 totals check and has three checks of its own, one of which fails.

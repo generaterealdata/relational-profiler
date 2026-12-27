@@ -3,9 +3,9 @@
 Check a whole database for broken links, wrong totals and duplicates. Free data profiler for CSV, Excel, SQLite, PostgreSQL,
 MySQL, SQL Server and Oracle.
 
-It shows you what looks wrong between the tables: orders without a customer, totals that do not add up, dates in the wrong
-order, people entered twice. You get a report that opens in your browser. It runs on your computer, and never changes or uploads
-your data.
+It shows you what looks wrong in the tables and between them: orders without a customer, totals that do not add up, dates in the
+wrong order, people entered twice, values that cannot be right. You get a report that opens in your browser. It runs on your
+computer, and never changes or uploads your data.
 
 ![The report for the demo shop](https://raw.githubusercontent.com/generaterealdata/relational-profiler/main/docs/report-screenshot.png)
 
@@ -50,6 +50,9 @@ relational-profiler profile my_data/ --open
 
 This writes `report.html` and opens it. The tool itself looks for the links between the tables, such as a customer number that
 stands in both files.
+
+If a table comes in several files, for example one for each month, put these into a folder of their own, such as `my_data/orders/`.
+They are then read as one table. [More][folders in folders]
 
 ### One file
 
@@ -145,13 +148,22 @@ In plain words: five order lines, numbers 501 to 505, belong to orders that do n
 
 What to do next:
 
-1. Click "rows and SQL" at the end of the line to see the rows, and a database query that finds them.
+1. Click "rows and SQL" at the end of the line to see the rows, and a database query that finds them. To get the wrong rows as
+   files for Excel, add `--rows-out wrong_rows` to the command.
 2. Find out why. Was the order deleted? Is one file older than the others?
 3. Correct the data where it comes from, and run the command again. The line should be gone.
 
-More about each kind of finding: [rows without a match][links], [totals], [dates], [rules], [duplicates] and [personal data].
+More about each kind of finding: [rows without a match][links], [totals], [dates], [rules], [duplicates], [values] and
+[personal data].
 
 ## What else it can do
+
+**Everything in one go.** The report, the charts and the description of your database (both below), linked with each other. Run it
+again next month, and it also says what has changed. [More][all]
+
+```
+relational-profiler all my_data/ --open
+```
 
 **See your data as charts.** For every column, and across tables, such as sales by product category. [More][explore]
 
@@ -169,11 +181,19 @@ relational-profiler docs my_data/ --open
 
 ![The documentation of the demo shop](https://raw.githubusercontent.com/generaterealdata/relational-profiler/main/docs/docs-screenshot.png)
 
-**See what changed.** Save a result with `profile my_data/ --json before.json`, and a later one as `after.json`. This shows which
-problems are new and which are fixed. [More][compare]
+**See what changed** between two folders, files or databases: rows that were added, removed or changed, and problems that are new
+or fixed. [More][compare]
 
 ```
-relational-profiler compare before.json after.json --open
+relational-profiler compare last_month/ this_month/ --open
+```
+
+**Check newer data the same way.** The first line writes down what holds in your data today, the second checks other data against
+it. [More][checks from the data]
+
+```
+relational-profiler profile my_data/ --save-checks checks.yml
+relational-profiler profile newer_data/ --config checks.yml --open
 ```
 
 ## Common questions
@@ -210,7 +230,7 @@ These run the checks for you, for example each time a file in a project changes,
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: generaterealdata/relational-profiler@v0.1.1
+- uses: generaterealdata/relational-profiler@v0.2.0
   with:
     path: my_data/
     fail-on: orphans,dates
@@ -235,11 +255,11 @@ that we kept aside while improving it:
 
 | Check | Reported and correct | Found, of all there were |
 |---|---:|---:|
-| Links between tables | 100% | 93.3% |
+| Links between tables | 100% | 95.6% |
 | Rows without a match | 100% | 100% |
 | Totals | 100% | 100% |
 | Dates in the wrong order | 100% | 100% |
-| Rules in the data | 100% | 70.5% |
+| Rules in the data | 100% | 67.5% |
 | Possible duplicates | 100% | 83.3% |
 | Personal data | 100% | 100% |
 
@@ -262,6 +282,7 @@ License: Apache-2.0. See [LICENSE] and [NOTICE].
 
 [Getting started]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/getting-started.md
 [inputs]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/inputs.md
+[folders in folders]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/inputs.md#folders-in-folders
 [Databases]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/databases.md
 [Python]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/python.md
 [example notebook]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/example.ipynb
@@ -270,13 +291,16 @@ License: Apache-2.0. See [LICENSE] and [NOTICE].
 [dates]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/dates.md
 [rules]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/rules.md
 [duplicates]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/duplicates.md
+[values]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/values.md
 [personal data]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/personal-data.md
+[all]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/documentation.md#all-pages-in-one-folder
 [explore]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/explore.md
 [docs]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/documentation.md
 [compare]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/compare.md
 [large files]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/large-files.md
 [links file]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/links-file.md
 [your own checks]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/checks.md
+[checks from the data]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/checks.md#checks-from-the-data
 [CI]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/ci.md
 [a badge]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/ci.md#a-badge
 [Accuracy]: https://github.com/generaterealdata/relational-profiler/blob/main/docs/accuracy.md

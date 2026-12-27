@@ -2,8 +2,10 @@
 reported)."""
 
 import random
+import sqlite3
 
 import jsonschema
+import pytest
 
 from relational_profiler import profile
 from relational_profiler.cli import main
@@ -226,6 +228,105 @@ def test_a_zero_is_not_called_empty(folder):
     assert r["orders.status decides whether orders.total is filled"]["rule"].endswith("empty or 0 for 1 other")
 
 
+def test_what_a_slip_of_the_finger_is():
+    from relational_profiler.rules import slip
+
+    for a, b, how in (("germny", "germany", "missing"), ("shiped", "shipped", "missing"), ("sshipped", "shipped", "missing"), ("recieved", "received", "swapped"),
+                      ("in trnasit", "in transit", "swapped"), ("adults", "adult", "missing"), ("skirts", "shirts", "changed"), ("iceland", "ireland", "changed")):
+        assert slip(a, b) == slip(b, a) == how, (a, b)
+    for a, b in (("35.000", "5.000"), ("+5.000", "5.000"), ("type b", "type a"), ("phase ii", "phase i"), ("stage xviii", "stage xvii"), ("2019-a", "2018-a"),
+                 ("atypical", "typical"), ("incomplete", "complete"), ("unemployed", "employed"), ("import duty", "export duty"), ("north west", "north east"),
+                 ("hypotension", "hypertension"), ("niger", "nigeria"), ("category a", "category"), ("size 38", "size 39")):
+        assert slip(a, b) is slip(b, a) is None, (a, b)
+
+
+def test_another_letter_can_make_another_word(folder):
+    """Skirts are no misspelled shirts: listed for whoever looks, but no finding."""
+    kinds = ["Shirts", "Trousers", "Jackets", "Shoes"] * 100
+    kinds[11] = "Skirts"
+    write_csv(folder, "articles", ["article_id", "category"], [[str(i + 1), k] for i, k in enumerate(kinds)])
+    p = profile(folder)
+    r = rules_by_id(p)["articles.category possible misspellings"]
+    assert r["confidence"] == "medium" and "'Skirts' (1 row) may be a misspelling of 'Shirts'" in r["rule"]
+    assert not [f for f in p.data["findings"] if f["kind"] == "rule"]
+    kinds[25] = "Trouesrs"  # a sure one next to it: that is a finding, the other one stays possible
+    write_csv(folder, "articles", ["article_id", "category"], [[str(i + 1), k] for i, k in enumerate(kinds)])
+    r = rules_by_id(profile(folder))
+    assert [(k, x["confidence"], [e["value"] for e in x["examples"]]) for k, x in r.items() if x["kind"] == "rare_value"] == [
+        ("articles.category rare spellings", "high", ["Trouesrs"]), ("articles.category possible misspellings", "medium", ["Skirts"])]
+
+
+def test_another_letter_that_another_column_settles(folder):
+    """Every other order to that address goes to Germany, so Gertany is no other country. Nothing says so for Nurway: its address is seen once.
+    And a brand makes shirts and skirts."""
+    lands, goods = ["Germany", "France", "Norway", "Austria"], ["Shirts", "Trousers", "Jackets", "Shoes", "Shirts", "Shirts"]
+    rows = [[str(i), f"{i % 40} Main Road", lands[i % 4], f"Brand {i % 7}", goods[i * 7 % 6]] for i in range(1, 801)]
+    rows[79][2], rows[120][2], rows[161][1:3], rows[200][4] = "Gertany", "Fiance", ["9 Side Road", "Nurway"], "Skirts"
+    write_csv(folder, "orders", ["order_id", "address", "country", "brand", "category"], rows)
+    p = profile(folder)
+    r = {k: x for k, x in rules_by_id(p).items() if x["kind"] == "rare_value"}
+    assert {k: (x["confidence"], [e["value"] for e in x["examples"]]) for k, x in r.items()} == {
+        "orders.country rare spellings": ("high", ["Fiance", "Gertany"]), "orders.country possible misspellings": ("medium", ["Nurway"]),
+        "orders.category possible misspellings": ("medium", ["Skirts"])}
+    assert "the other rows with the same address hold the common value" in r["orders.country rare spellings"]["evidence"][-1]
+    assert [f["exceptions"] if "exceptions" in f else f["rows"] for f in p.data["findings"] if "country" in str(f)] == [2]
+
+
+def test_a_misspelled_name_of_somebody_who_comes_again(folder):
+    """The salespeople of many orders. Nobody is named in the sentence; first names alone are left out: Christan can be somebody else."""
+    staff = ["Amanda Freitag", "Boris Lund", "Carla Moen", "Diego Ruiz", "Elena Vik", "Christina Berg", "Greta Holm", "Hanna Dahl", "Ivan Falk", "Julia Lind"]
+    rows = [[str(i), staff[i % 10], staff[i % 10].split()[0]] for i in range(1, 401)]
+    rows[37][1], rows[44][2] = "Amanda Frietag", "Christna"
+    write_csv(folder, "orders", ["order_id", "salesperson", "first_name"], rows)
+    p = profile(folder)
+    assert [k for k in rules_by_id(p) if "rare" in k] == ["orders.salesperson rare spellings"]
+    r = rules_by_id(p)["orders.salesperson rare spellings"]
+    assert (r["confidence"], r["exceptions"], r["rule"]) == ("high", 1, "1 rare value one letter away from a common value")
+    assert r["examples"] == [{"value": "Amanda Frietag", "rows": 1, "common": "Amanda Freitag", "common_rows": 40}] and "Amanda Frietag" in r["sql"]
+    [f] = [f for f in p.data["findings"] if f["kind"] == "rule"]
+    assert "Amanda" not in f["message"]
+    q = profile(folder, mask_pii=True)
+    assert rules_by_id(q)["orders.salesperson rare spellings"]["summary"] == r["summary"] and "Frietag" not in q.to_json() + q.html()
+
+
+def test_what_many_keys_do_not_decide_is_seen_in_a_part_of_them(folder, monkeypatch):
+    """3,000 customers decide their town and nothing else about 12,000 orders. Only the town is compared in all rows, and the rules are the same."""
+    from relational_profiler import rules
+
+    r = random.Random(5)
+    towns = [f"Town {a}{b}" for a in "abcdefghij" for b in "klmnopqrst"]
+    rows = [[str(i), str(c), towns[c % 100] if i != 700 else "Town xy", str(r.randint(1, 60)), str(r.randint(1, 400)), r.choice("ABCDEFGH")]
+            for i, c in enumerate((k * 7 % 3000 + 1 for k in range(12000)), 1)]
+    write_csv(folder, "orders", ["order_id", "buyer_no", "ship_town", "shelf_no", "weight", "lane"], rows)
+    whole = profile(folder).data["rules"]
+    asked, real = [], rules._one_value
+
+    def noted(db, t, keys, some, where=""):
+        asked.append((keys, [c.name for c in some], bool(where)))
+        return real(db, t, keys, some, where)
+    monkeypatch.setattr(rules, "_one_value", noted)
+    monkeypatch.setattr(rules, "MANY_KEYS", 1000)
+    monkeypatch.setattr(rules, "PART", 5)
+    assert profile(folder).data["rules"] == whole
+    [town] = [x for x in whole if x["id"] == "orders.buyer_no decides orders.ship_town"]
+    assert town["exceptions"] == 1
+    of_buyers = [(columns, part) for keys, columns, part in asked if "buyer_no" in keys[-1]]
+    assert of_buyers == [(["ship_town", "shelf_no", "weight", "lane"], True), (["ship_town"], False)]
+
+
+def test_the_same_data_gives_the_same_examples(folder):
+    """More rows break a rule by the same amount than are shown: the ones with the smallest keys are, whatever their place in the file."""
+    rng = random.Random(4)
+    rows = []
+    for i in range(1, 2001):
+        q, p = rng.randint(1, 9), rng.randint(100, 9900) / 100
+        rows.append([i, q, f"{p:.2f}", f"{q * p + (1 if i % 200 == 7 else 0):.2f}"])
+    rng.shuffle(rows)
+    write_csv(folder, "order_items", ["item_id", "quantity", "unit_price", "line_total"], rows)
+    r = next(r for r in profile(folder).data["rules"] if r["kind"] == "derived")
+    assert r["exceptions"] == 10 and [str(x["key"]) for x in r["examples"]] == ["7", "207", "407", "607", "807"]
+
+
 def test_the_same_data_gives_the_same_rule_text(folder):
     """Misspellings seen equally often are listed by value, not in the order DuckDB happens to return them."""
     kinds = ["delivered", "in transit", "collected", "returned"] * 100
@@ -234,3 +335,65 @@ def test_the_same_data_gives_the_same_rule_text(folder):
     rule = rules_by_id(profile(folder))["parcels.state rare spellings"]
     assert [e["value"] for e in rule["examples"]] == ["collectd", "delivred", "returnde"]
     assert "IN ('collectd', 'delivred', 'returnde')" in rule["sql"]
+
+
+def test_a_date_that_all_rows_share_is_no_rule(folder):
+    """exported_on is after every other date, and says nothing about any row."""
+    rows = [[str(i), f"2024-{i % 12 + 1:02d}-{i % 28 + 1:02d}", f"2024-{i % 12 + 1:02d}-{min(28, i % 28 + 3):02d}", "2025-06-30"] for i in range(1, 121)]
+    write_csv(folder, "orders", ["order_id", "ordered_on", "shipped_on", "exported_on"], rows)
+    ids = {r["id"] for r in profile(folder).data["rules"] if r["kind"] == "date_order"}
+    assert not [x for x in ids if "exported_on" in x]
+
+
+@pytest.mark.parametrize("columns", [("city", "zip"), ("zip", "city")])
+def test_other_mistakes_do_not_hide_a_wrong_postal_code(tmp_path, columns):
+    """Eight cities with many customers each. Every postal code has a few rows where the city is not known, is written in another way or is
+    an e-mail address, so no postal code has one city only."""
+    cities = [("Berlin", "10115"), ("Hamburg", "20095"), ("Munich", "80331"), ("Vienna", "1010"), ("Graz", "8010"), ("Zurich", "8001"), ("Paris", "75001"), ("Lyon", "69001")]
+    rows = [[i, *cities[i % 8]] for i in range(800)]
+    for i in range(32):
+        rows[100 + i][1] = ["unknown", "Unknown", "n/a", "TBD"][i // 8]
+    for i in range(16):
+        rows[200 + i][1] = rows[200 + i][1].upper()
+    wrong = {301: "20095", 402: "8010", 503: "75001"}
+    for i, code in wrong.items():
+        rows[i][2] = code
+    for i in range(600, 612):
+        rows[i][1] = f"someone{i}@mail.example"
+    con = sqlite3.connect(tmp_path / "x.db")
+    con.execute(f"CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, {columns[0]} TEXT, {columns[1]} TEXT)")
+    con.executemany("INSERT INTO customers (customer_id, city, zip) VALUES (?, ?, ?)", rows)
+    con.commit()
+    p = profile(tmp_path / "x.db")
+    rule = f"customers.{columns[0]} decides customers.{columns[1]}"
+    r = rules_by_id(p)[rule]
+    odd = sorted(wrong) if columns[0] == "city" else sorted([*wrong, *range(600, 612)])  # each e-mail address is there once, so it decides nothing
+    assert r["confidence"] == "high" and r["exceptions"] == len(odd) and r["rows_checked"] == 800 - 32 - 12 * (columns[0] == "city")
+    assert "rows with a word for 'not known' (n/a, tbd, unknown) are left out" in r["evidence"]
+    assert sorted(x[0] for x in con.execute(r["sql"]).fetchall()) == odd
+    con.close()
+    assert rule in [f.get("rule") for f in p.data["findings"]]
+    assert {x["value" if columns[0] == "city" else "usual"] for x in r["examples"]} <= {c for c, _ in cities}  # not in small letters
+
+
+def test_a_status_behind_many_flags(folder):
+    status = ["pending", "shipped", "delivered", "cancelled"]
+    rows = [[str(i), *(["true", "false"][i * k % 7 % 2] for k in range(1, 15)), status[i % 4], f"2025-03-{i % 27 + 1:02d}" if i % 4 in (1, 2) and i != 9 else "", str(i % 50 + 1)]
+            for i in range(1, 301)]
+    write_csv(folder, "orders", ["order_id", *(f"flag_{k}" for k in range(1, 15)), "status", "shipped_at", "amount"], rows)
+    r = rules_by_id(profile(folder))["orders.status decides whether orders.shipped_at is filled"]
+    assert (r["confidence"], r["exceptions"], r["rows_checked"]) == ("high", 1, 300) and r["examples"][0]["key"] == "9"
+
+
+@pytest.mark.parametrize("written, left_out, wrong", [([], 0, 0), (["Oslo"], 0, 1), (["unknown"] * 3, 3, 0)])
+def test_the_rows_that_a_column_rule_counts(folder, written, left_out, wrong):
+    rows = [[f"{1000 + 7 * z}", f"Town {z}"] for z in range(6) for _ in range(10)]
+    rows[0][1] = rows[1][1] = ""
+    for row, city in zip(rows[40:], written):
+        row[1] = city
+    rows += [["9001", "Alone"], ["9002", "Half"], ["9002", ""], ["", "Nowhere"], ["", "Nowhere"]]
+    write_csv(folder, "places", ["place_id", "zip", "city"], [[str(i), *r] for i, r in enumerate(rows, 1)])
+    r = rules_by_id(profile(folder))["places.zip decides places.city"]
+    # ten rows for each of six postal codes, without the two that have no city; "unknown" is no city either
+    assert (r["rows_checked"], r["exceptions"]) == (58 - left_out, wrong)
+    assert r["evidence"][0].startswith(f"6 zip values repeat in {58 - left_out} rows")

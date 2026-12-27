@@ -1,6 +1,7 @@
 """explore(): every number is worked out again with pandas, and the page keeps its promises."""
 
 import json
+import random
 import re
 
 import numpy as np
@@ -10,6 +11,8 @@ import pytest
 import relational_profiler
 from relational_profiler import explore
 from relational_profiler.statistics import _nice, _periods, _without_tails
+
+from conftest import write_csv
 
 N = 400
 
@@ -240,6 +243,18 @@ def test_personal_data_is_shown_and_masked_on_request(result, frames):
     assert [t["relations"] for t in masked.data["tables"]] == [t["relations"] for t in result.data["tables"]]
 
 
+def test_people_who_come_again_are_groups(tmp_path):
+    """Sales by salesperson; with mask_pii, and by first names, nothing."""
+    r = random.Random(3)
+    staff = ["Anna Adler", "Ben Bauer", "Carla Costa", "David Dietz", "Elena Evans", "Felix Fischer", "Greta Garcia", "Hugo Hansen", "Ivan Jansen", "Julia Keller"]
+    rows = [[i, staff[i % 10], staff[i % 10].split()[0], round(r.gauss(100 + 40 * (i % 10), 20), 2)] for i in range(1, 401)]
+    write_csv(tmp_path, "sales", ["sale_id", "salesperson", "first_name", "amount"], rows)
+    x = explore(tmp_path)
+    assert [y["columns"] for y in table(x, "sales")["relations"]] == [["amount", "salesperson"]] and "Hugo Hansen" in x.html()
+    hidden = explore(tmp_path, mask_pii=True)
+    assert table(hidden, "sales")["relations"] == [] and "Hugo Hansen" not in hidden.html()
+
+
 def test_no_values(frames):
     x = explore(frames, include_values=False)
     text = json.dumps(x.data) + x.html()
@@ -297,3 +312,22 @@ def test_round_steps_and_tails():
     assert _without_tails(0, 1e6, 1, 10) == (0, 10) and _without_tails(0, 12, 1, 10) == (0, 12)
     import datetime as dt
     assert len(_periods(dt.date(2024, 1, 31), dt.date(2025, 1, 1), "month")) == 13
+
+
+def test_a_sample_shows_which_columns_have_common_patterns(folder, monkeypatch):
+    from relational_profiler import statistics
+
+    r = random.Random(4)
+    words = "red blue big small old new wide narrow Oslo Rome lamp chair table".split()
+    write_csv(folder, "things", ["thing_id", "code", "token", "room", "about", "town"], [
+        [str(i), f"AB-{i:04d}", f"{r.getrandbits(80):020x}", f"Room {i}" if i % 60 == 0 else "", " ".join(r.choice(words) for _ in range(9)), r.choice(["Århus", "Köln", "Łódź"])]
+        for i in range(1, 1201)])
+
+    def patterns():
+        return {c["name"]: c["text"]["patterns"] for c in explore(folder).data["tables"][0]["columns"] if c.get("text")}
+
+    in_all_rows = patterns()
+    monkeypatch.setattr(statistics, "SOME_ROWS", 50)
+    assert patterns() == in_all_rows
+    assert in_all_rows["code"] == [{"pattern": "AA-9999", "rows": 1200}] and in_all_rows["token"] is None and in_all_rows["about"] is None
+    assert [x["pattern"] for x in in_all_rows["room"]] == ["Aa\u2026 9\u2026"] and sum(x["rows"] for x in in_all_rows["town"]) == 1200

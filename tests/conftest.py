@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import sqlite3
 from pathlib import Path
 
@@ -18,6 +19,51 @@ def write_csv(folder: Path, name: str, header: list[str], rows: list[list]) -> P
         for r in rows:
             w.writerow(["" if v is None else v for v in r])
     return path
+
+
+def table_statements(tables: dict, types: dict, prefix: str = "", keys: bool = True, day: str = "'{}'", text: str = "'{}'", rows_at_once: int = 100) -> list[str]:
+    """CREATE TABLE and INSERT for tables given as lists of rows (dicts), for any engine. types: int, float, str and date -> the type of
+    a column with such values; keys: the first column is the primary key; day, text: how a day and a text are written."""
+    def value(v):
+        return "NULL" if v is None else day.format(v.isoformat()) if isinstance(v, dt.date) else text.format(v.replace("'", "''")) if isinstance(v, str) else repr(v)
+
+    out = []
+    for name, rows in tables.items():
+        kinds = {}
+        for c in rows[0]:
+            there = {type(r[c]) for r in rows if r[c] is not None}
+            kinds[c] = types[float if float in there else there.pop()]
+        key = f", PRIMARY KEY ({next(iter(kinds))})" if keys else ""
+        out.append(f"CREATE TABLE {prefix}{name} ({', '.join(f'{c} {k}' for c, k in kinds.items())}{key})")
+        for start in range(0, len(rows), rows_at_once):
+            out.append(f"INSERT INTO {prefix}{name} VALUES " + ", ".join(f"({', '.join(map(value, r.values()))})" for r in rows[start:start + rows_at_once]))
+    return out
+
+
+def saved(folder: Path, text: str) -> Path:
+    """A links file with this text."""
+    (folder / "links.yml").write_text(text, encoding="utf-8")
+    return folder / "links.yml"
+
+
+def listed(p, run) -> None:
+    """Every count that comes with SQL is the number of rows that the SQL gives in the source, and none is without it. The SQL for copies
+    gives each row once, and how often it is there; the SQL for values that are not unique lists all rows that share one. SQLite and SQL Server
+    have no patterns, so a check with one has no SQL there."""
+    counted = [(r["id"], r["violations"], r["sql"], 0) for r in p.data["date_checks"]]
+    counted += [(r["id"], r["exceptions"], r["sql"], 0) for r in p.data["rules"] + p.data["value_checks"]]
+    counted += [(c["id"], c["exceptions"], c["sql"], c["kind"] == "unique") for c in p.data.get("checks") or [] if c["sql"] or c["kind"] != "matches"]
+    counted += [(x["id"], x["health"]["orphans"]["rows"], x["health"]["orphans"]["sql"], 0) for x in p.accepted_links]
+    wrong = {}
+    for what, n, sql, more in counted:
+        assert sql or not n, f"no SQL for {what}"
+        if n:
+            copies = "COUNT(*) AS copies" in sql
+            rows = run(f"SELECT copies - 1 FROM ({sql.rpartition('ORDER BY')[0]}) g" if copies else sql.rstrip(";"))
+            got = sum(r[0] for r in rows) if copies else len(rows)
+            if got != n and not (more and got > n):
+                wrong[what] = f"{n} counted, {got} listed by: {sql}"
+    assert not wrong, "\n\n".join(f"{k}: {v}" for k, v in wrong.items())
 
 
 def write_sqlite(path: Path, script: str) -> Path:

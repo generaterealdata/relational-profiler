@@ -9,9 +9,20 @@ mistakes. The report looks for:
 | a status decides whether a column is filled | `shipped_at` is filled when `status` is `shipped` or `delivered`, and empty when it is `pending` (an amount can also be 0) |
 | a column computed from others | `line_total = quantity × unit_price`, `total = subtotal + tax + shipping`, within the tolerance |
 | dates in order inside a table | `reported` is never before `measured` (pairs not already checked under [dates](dates.md)) |
-| a rare misspelling | `Bostn` (1 row) next to `Boston` (39 rows) |
+| a rare misspelling: a letter is missing, doubled or swapped | `Bostn` (1 row) next to `Boston` (39 rows) |
+| a rare misspelling with another letter in it, when a second column settles it | `Gertany`, where all other orders to that address have `Germany`; without such a column it is listed as possible |
 | one period at a time | an employee's contracts do not overlap |
 | a limit inside a row | a discount is not more than the price |
+
+and, for tables that belong together:
+
+| Rule | Example |
+|---|---|
+| nearly every row has rows in the other table | all orders have order lines, but three have none |
+| nearly every row has exactly one | an order has one invoice; two orders have two, each with the whole amount |
+| a status decides whether there are any | `shipped` orders have a shipment, `cancelled` ones have none |
+| a date kept in two places | `customers.last_order_date` is the date of the customer's newest order |
+| a chain that comes to an end | an employee whose manager is, two steps further, the employee again |
 
 Each rule comes with how many rows were checked, the rows that break it, examples and a SQL query that lists them.
 
@@ -19,6 +30,9 @@ Each rule comes with how many rows were checked, the rows that break it, example
 price, `shipped` and `shipped_at`), medium when only the values do. Only high-confidence rules with exceptions appear
 under "What needs attention" and count for `--fail-on rules`; the others are listed in the "Rules in the data"
 section.
+
+Words for "not known" (`unknown`, `n/a`, `tbd`) are left out: no postal code decides them. When they stand in a column of cities, they
+are listed under [values that look wrong](values.md).
 
 Tables with fewer than 30 rows are not searched, and neither are tables read as a sample. `--no-rules` turns the search off.
 

@@ -36,6 +36,7 @@
         "auto_totals": {"type": "boolean"},
         "auto_rules": {"type": "boolean"},
         "auto_duplicates": {"type": "boolean"},
+        "auto_values": {"type": "boolean"},
         "tips": {"type": "boolean", "description": "false with --no-tips"},
         "include_values": {"type": "boolean"},
         "mask_pii": {"type": "boolean", "description": "true with --mask-pii: no value of a personal-data column"}
@@ -73,6 +74,8 @@
         "design_hints": {"$ref": "#/$defs/count"},
         "duplicate_groups": {"$ref": "#/$defs/count", "description": "high-confidence groups of possible duplicates"},
         "duplicate_rows": {"$ref": "#/$defs/count", "description": "rows beyond the first of each such group"},
+        "value_checks": {"$ref": "#/$defs/count", "description": "value_checks with confidence high: each is a finding"},
+        "value_checks_possible": {"$ref": "#/$defs/count", "description": "value_checks with confidence medium: listed only"},
         "checks": {
           "description": "only with checks of your own: how many ended which way",
           "type": "object",
@@ -124,7 +127,8 @@
     "skipped": {
       "type": "array",
       "items": {"type": "object", "required": ["file", "reason"],
-                "properties": {"file": {"type": "string"}, "reason": {"type": "string"}}}
+                "properties": {"file": {"type": "string"}, "reason": {"type": "string"},
+                               "failed": {"const": true, "description": "it holds data that could not be read, so nothing in it was checked"}}}
     },
     "warnings": {"type": "array", "items": {"type": "string"}},
     "changes": {
@@ -151,7 +155,7 @@
           "tolerance_days": {"type": "number"},
           "rows_compared": {"$ref": "#/$defs/count"},
           "violations": {"$ref": "#/$defs/count"},
-          "likely_meaning_differs": {"type": "boolean", "description": "found by name, but more than half of the rows break it: one of the dates probably means something else, so it is a note (kind dates_meaning)"},
+          "likely_meaning_differs": {"type": "boolean", "description": "found by name, but more than a quarter of the rows break it (more than half, when fewer than 10 do): one of the dates probably means something else, so it is a note (kind dates_meaning)"},
           "share": {"$ref": "#/$defs/share"},
           "max_days_early": {"type": ["integer", "null"]},
           "child_key": {"type": ["string", "null"]},
@@ -170,8 +174,8 @@
                      "share", "examples", "sql", "summary"],
         "properties": {
           "id": {"type": "string", "description": "stable across runs; rules: ignore in the links file takes it"},
-          "kind": {"enum": ["column_rule", "conditional", "derived", "date_order", "overlap", "row_limit", "rare_value", "copied_column",
-                            "code_list"]},
+          "kind": {"enum": ["column_rule", "conditional", "derived", "date_order", "overlap", "row_limit", "rare_value", "state_rows",
+                            "no_rows", "two_rows", "kept_date", "loop", "copied_column", "code_list"]},
           "table": {"type": "string"},
           "columns": {"type": "array", "items": {"type": "string"}},
           "rule": {"type": "string", "description": "the rule in plain words"},
@@ -182,6 +186,32 @@
           "share": {"$ref": "#/$defs/share"},
           "examples": {"type": "array", "items": {"type": "object"}},
           "sql": {"type": ["string", "null"], "description": "lists the rows that break the rule"},
+          "summary": {"type": "string"}
+        }
+      }
+    },
+    "value_checks": {
+      "description": "values and rows that look wrong (advisory). The ones with confidence high are findings of kind values, or repeated_key for a key that rows share. With --no-value-checks or --quick only repeated_key.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "table", "columns", "rule", "confidence", "evidence", "rows_checked", "exceptions",
+                     "share", "examples", "sql", "summary"],
+        "properties": {
+          "id": {"type": "string", "description": "stable across runs; values: ignore in the links file takes it"},
+          "kind": {"enum": ["repeated_key", "row_count", "copied_rows", "empty_rows", "repeated_value", "missing", "stops", "gap", "wrong_type",
+                            "spreadsheet", "encoding", "characters", "not_valid", "placeholder", "range", "far_value", "other_column",
+                            "format", "spelling", "cut_off"]},
+          "table": {"type": "string"},
+          "columns": {"type": "array", "items": {"type": "string"}, "description": "empty when it is about whole rows"},
+          "rule": {"type": "string", "description": "how it should be, in plain words"},
+          "confidence": {"enum": ["high", "medium"], "description": "medium: look at it, there may be a good reason"},
+          "evidence": {"type": "array", "items": {"type": "string"}},
+          "rows_checked": {"$ref": "#/$defs/count"},
+          "exceptions": {"$ref": "#/$defs/count", "description": "the rows it is about"},
+          "share": {"$ref": "#/$defs/share"},
+          "examples": {"type": "array", "items": {"type": "object"}},
+          "sql": {"type": ["string", "null"], "description": "lists the rows"},
           "summary": {"type": "string"}
         }
       }
@@ -277,6 +307,7 @@
         "periods": {"type": "array", "items": {"type": "string"}, "description": "rules: periods, as written"},
         "limits": {"type": "array", "items": {"type": "string"}, "description": "rules: limits, as written"},
         "ignored_duplicates": {"type": "array", "items": {"type": "string"}, "description": "duplicates: ignore"},
+        "ignored_values": {"type": "array", "items": {"type": "string"}, "description": "values: ignore"},
         "checks": {"type": "integer", "description": "how many checks of your own"}
       }
     },
@@ -290,7 +321,7 @@
           "properties": {"source": {"type": ["string", "null"]}, "generated_at": {"type": ["string", "null"]},
                          "tool_version": {"type": ["string", "null"]}}
         },
-        "checked": {"type": "array", "items": {"enum": ["orphans", "totals", "not-checked", "dates", "pii", "rules", "duplicates", "checks"]}},
+        "checked": {"type": "array", "items": {"enum": ["orphans", "totals", "not-checked", "dates", "pii", "rules", "duplicates", "values", "keys", "checks"]}},
         "new": {"$ref": "#/$defs/issues"},
         "fixed": {"$ref": "#/$defs/issues"},
         "unchanged": {"$ref": "#/$defs/issues"},
@@ -327,9 +358,9 @@
       "properties": {
         "severity": {"enum": ["problem", "warning", "note"]},
         "kind": {"enum": ["orphans", "self_pointing", "declared_key_broken", "no_key", "table", "empty_table",
-                          "totals", "cycle", "possible_links", "skipped", "input", "link_table",
+                          "totals", "cycle", "possible_links", "skipped", "input", "link_table", "other_part", "parts",
                           "not_checked", "sampled", "no_declared_links", "dates", "pii", "pii_possible", "secret", "rule",
-                          "design", "duplicates", "dates_meaning", "check", "check_warning"]},
+                          "design", "duplicates", "dates_meaning", "check", "check_warning", "lines", "values", "repeated_key"]},
         "message": {"type": "string"},
         "table": {"type": "string"},
         "link": {"type": "string"},
@@ -396,7 +427,23 @@
           }
         },
         "columns": {"type": "array", "items": {"$ref": "#/$defs/column"}},
-        "warnings": {"type": "array", "items": {"type": "string"}}
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "lines": {
+          "type": "array",
+          "description": "lines of the file that are no rows, or broken: what was left out or changed while reading",
+          "items": {
+            "type": "object",
+            "required": ["kind", "rows", "line_numbers", "severity", "message"],
+            "properties": {
+              "kind": {"enum": ["too_long", "too_short", "open_quote", "cut_off", "names_again", "names_row", "total", "note", "above", "empty",
+                                "no_names", "few_names"]},
+              "rows": {"$ref": "#/$defs/count"},
+              "line_numbers": {"type": "array", "items": {"type": "integer"}, "maxItems": 5},
+              "severity": {"enum": ["problem", "warning", "note"]},
+              "message": {"type": "string"}
+            }
+          }
+        }
       }
     },
     "column": {
@@ -457,6 +504,8 @@
           "required": ["per_value", "bins"],
           "properties": {
             "per_value": {"type": "boolean"},
+            "below": {"$ref": "#/$defs/count", "description": "dates: rows with a day before the year 1000, which are in no bar"},
+            "above": {"$ref": "#/$defs/count", "description": "dates: rows with a day after the year 2199, which are in no bar"},
             "bins": {
               "type": "array",
               "items": {"type": "object", "required": ["from", "to", "count"],
@@ -554,6 +603,12 @@
                 "checked_in_full_file": {"type": "boolean", "description": "the parent file was sampled, so the child values were looked up in every row of it"},
                 "estimated_rows": {"type": ["integer", "null"], "description": "sampled child: orphan rows estimated for the whole table"},
                 "not_checked_reason": {"type": "string", "description": "\"no rows\" when the child table is empty"},
+                "in_other_parts": {
+                  "type": "object",
+                  "description": "rows whose value is not in the parent, but in other parts or versions of it (orders_2025_01 beside orders_2025_02); not counted as orphans",
+                  "required": ["rows", "tables"],
+                  "properties": {"rows": {"$ref": "#/$defs/count"}, "tables": {"type": "array", "items": {"type": "string"}}}
+                },
                 "suggested_index": {"type": ["string", "null"], "description": "the CREATE INDEX that would make the check possible; a suggestion, never run"}
               }
             },
@@ -591,9 +646,21 @@
                    "typical_gap", "typical_gap_share", "parent_higher", "parent_lower", "total_gap", "worst",
                    "summary"],
       "properties": {
-        "id": {"type": "string"},
-        "parent": {"type": "object", "required": ["table", "column", "key"]},
-        "child": {"type": "object", "required": ["table", "column", "key"]},
+        "id": {"type": "string", "description": "orders.total = sum(order_items.quantity x unit_price) + shipping"},
+        "how": {"enum": ["sum", "count", "average"], "description": "what the child rows are worked into"},
+        "parent": {
+          "type": "object",
+          "required": ["table", "column", "key"],
+          "properties": {"table": {"type": "string"}, "column": {"type": "string"}, "key": {"type": "string"},
+                         "columns": {"type": "array", "items": {"type": "string"}, "description": "the total, then the columns next to it that go with the sum"}}
+        },
+        "child": {
+          "type": "object",
+          "required": ["table", "column", "key"],
+          "properties": {"table": {"type": "string"}, "column": {"type": ["string", "null"], "description": "null when the rows are counted"},
+                         "key": {"type": "string"},
+                         "columns": {"type": "array", "items": {"type": "string"}, "description": "every column of the child row that takes part"}}
+        },
         "link": {"type": "string"},
         "origin": {"enum": ["user", "auto", "config"]},
         "filters": {
@@ -627,13 +694,15 @@
           }
         },
         "summary": {"type": "string"},
+        "sql": {"type": ["string", "null"], "description": "lists the parent rows that differ, with what the total should be"},
         "explanations": {
           "type": "array",
           "items": {
             "type": "object",
             "required": ["pattern", "rows", "share", "message", "suggestion"],
             "properties": {
-              "pattern": {"enum": ["status_value", "zero_parent", "no_children", "ratio", "difference", "rounding"]},
+              "pattern": {"enum": ["columns", "copies", "left_out", "status_value", "zero_parent", "no_children", "ratio", "difference",
+                                   "rounding"]},
               "rows": {"$ref": "#/$defs/count"},
               "share": {"$ref": "#/$defs/share"},
               "message": {"type": "string"},

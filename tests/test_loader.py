@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from relational_profiler.loader import InputError, load
@@ -97,6 +99,39 @@ def test_broken_csv_is_skipped_not_fatal(folder):
     assert "good" in names
     assert "binary" not in names
     assert any(s["file"] == "binary.csv" and "could not be read" in s["reason"] for s in db.skipped)
+
+
+@pytest.mark.parametrize("start, what", [
+    (b"<!DOCTYPE html>\n<html><body>Not found, sorry</body></html>", "a web page"), (b"\xef\xbb\xbf  <HTML><head>", "a web page"),
+    (b"%PDF-1.7\n1 0 obj", "a PDF document"), (b"PK\x03\x04 and so on", "an Excel or ZIP file"), (b"\xd0\xcf\x11\xe0", "an old Excel or Word file"),
+    (b"\x89PNG\r\n", "a picture"), (b"PAR1....", "a Parquet file"), (b"SQLite format 3\x00", "a SQLite file"),
+])
+def test_a_file_that_is_no_csv_file(folder, start, what):
+    """What a failed download leaves, or a file with a wrong ending: the reason is said, and the other files are read."""
+    write_csv(folder, "good", ["id"], [["1"]])
+    (folder / "orders.csv").write_bytes(start + b"\nmore,of,it\n1,2,3\n")
+    db = load(folder)
+    assert [t.name for t in db.tables] == ["good"]
+    [s] = db.skipped
+    assert s["file"] == "orders.csv" and s["reason"].startswith(f"it is {what}") and s["reason"].endswith(", not a CSV file") and s["failed"]
+
+
+def test_a_csv_file_that_starts_with_a_sign(folder):
+    (folder / "tags.csv").write_text("<tag>,uses\n<b>,3\n<i>,5\n", encoding="utf-8")
+    db = load(folder)
+    assert [(t.name, t.row_count) for t in db.tables] == [("tags", 2)] and not db.skipped
+
+
+def test_sqlite_text_in_another_encoding(tmp_path):
+    """An old program wrote Windows-1252 into a SQLite file. The letters are read right, and the report says so."""
+    con = sqlite3.connect(tmp_path / "old.db")
+    con.execute("CREATE TABLE cities (city_id INTEGER PRIMARY KEY, name TEXT, code TEXT)")
+    con.executemany("INSERT INTO cities VALUES (?, CAST(? AS TEXT), ?)", [(1, "Köln".encode("cp1252"), "K"), (2, "München".encode("utf-8"), "M"), (3, b"Bonn", "B")])
+    con.commit()
+    con.close()
+    db = load(tmp_path / "old.db")
+    assert [x for x, in db.con.execute(f"SELECT name FROM {db.table('cities').sql} ORDER BY city_id").fetchall()] == ["Köln", "München", "Bonn"]
+    assert any("Windows-1252" in w for w in [*db.warnings, *db.table("cities").warnings, *db.table("cities").column("name").notes])
 
 
 def test_parquet(folder):

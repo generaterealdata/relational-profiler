@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import json
+import sqlite3
 
 import duckdb
 import pytest
@@ -134,7 +136,7 @@ def test_personal_data_and_no_values(shop):
     ({"compare": "orders.order_date > orders.quantity"}, "cannot be compared"),
     ({"condition": "orders", "sql": "quantity >"}, "not a valid condition"),
     ({"condition": "orders", "sql": "missing > 1"}, "not a valid condition"),
-    ({"condition": "orders", "sql": "order_id > 1"}, "kept as text"),
+    ({"condition": "orders", "sql": "code > 1"}, "a code that is not a plain number is text"),
     ({"never_empty": "orders.customer_id", "allow": "a few"}, "allow must be"),
     ({"never_empty": "orders.customer_id", "level": "error"}, "level must be"),
 ])
@@ -143,10 +145,59 @@ def test_mistakes_are_errors(shop, check, say):
         run(shop, check)
 
 
+@pytest.mark.parametrize("engine", ["csv", "sqlite", "parquet"])
+@pytest.mark.parametrize("key", ["order_id", "OrderID", "orderid"])
+def test_conditions_on_keys(tmp_path, engine, key):
+    """A key made of whole numbers can be compared with a number, and with text where the condition needs it. A code with zeros in front is text."""
+    names, rows = [key, "box_code", "amount"], [(i, f"{i % 50:03d}", i * 2) for i in range(1, 201)]
+    data = tmp_path / ("shop.sqlite" if engine == "sqlite" else "data")
+    if engine == "sqlite":
+        con = sqlite3.connect(data)
+        con.execute(f"CREATE TABLE orders ({key} INTEGER, box_code TEXT, amount INTEGER)")
+        con.executemany("INSERT INTO orders VALUES (?, ?, ?)", rows)
+        con.commit()
+        con.close()
+    else:
+        data.mkdir()
+        write_csv(data, "orders", names, rows)
+    if engine == "parquet":
+        duckdb.sql(f"COPY (SELECT {key}, printf('%03d', CAST(box_code AS INTEGER)) AS box_code, amount FROM read_csv('{(data / 'orders.csv').as_posix()}')) "
+                   f"TO '{(data / 'orders.parquet').as_posix()}' (FORMAT parquet)")
+        (data / "orders.csv").unlink()
+    broken = {f"{key} > 60": 60, f"{key} BETWEEN 11 AND 200": 10, f"{key} % 2 = 0": 100, f"{key} >= '101'": 100, f"{key} = '7'": 199, f"{key} IN (1, 2, 3)": 197,
+              f"{key} * 2 = amount": 0, "box_code = '007'": 196, f"{key} > 100 AND box_code < '010'": 180}
+    if engine != "sqlite" or key != "orderid":
+        broken |= {f"{key} LIKE '1%'": 89, f"length({key}) < 3": 101, f"{key} <> 'none'": 0}  # these need the text of it
+    if key == "orderid":  # stored as a number
+        broken = {sql: n for sql, n in broken.items() if "LIKE" not in sql and "length" not in sql and "none" not in sql}
+    got = run(data, *({"condition": "orders", "sql": sql} for sql in broken), rows_out=tmp_path / "rows")
+    assert {c["id"].removeprefix("orders: "): c["exceptions"] for c in got} == broken
+    with open(tmp_path / "rows" / "findings.csv", encoding="utf-8-sig", newline="") as f:
+        listed = [int(r["rows_in_file"] or 0) for r in csv.DictReader(f) if r["kind"] == "check"]
+    assert sorted(listed) == sorted(n for n in broken.values() if n)
+
+def test_a_total_for_some_orders(folder):
+    """--where on a key: 0.1 wanted it in quotes."""
+    write_csv(folder, "orders", ["order_id", "total"], [(i, i * 3 + (i < 10)) for i in range(1, 101)])
+    write_csv(folder, "order_items", ["item_id", "order_id", "amount"], [(3 * i + k, i, i) for i in range(1, 101) for k in range(3)])
+    totals = "orders.total=sum(order_items.amount)"  # one of them needs no list
+    assert [profile(folder, totals=totals, where=w).data["totals"][0][x] for w in (None, "orders: order_id >= 10", "order_items: order_id < 50")
+            for x in ("parents_compared", "mismatches")] == [100, 9, 91, 0, 100, 60]
+    with pytest.raises(InputError, match="--where is not a valid condition for orders: .*nothing"):
+        profile(folder, totals=totals, where="orders: order_id > 5 AND nothing = 1")
+
+
 def test_a_failed_conversion_does_not_show_the_value(shop):
     with pytest.raises(InputError) as err:
         run(shop, {"condition": "customers", "sql": "CAST(email AS INTEGER) > 1"})
     assert "@" not in str(err.value) and "TRY_CAST" in str(err.value)
+
+
+def test_one_check_needs_no_list(shop):
+    p = profile(shop, checks={"never_empty": "orders.customer_id"}, dates="orders.shipped_date >= orders.order_date", config=False)
+    assert len(p.data["checks"]) == 1 and [d["origin"] for d in p.data["date_checks"] if d["later"]["column"] == "shipped_date"] == ["config"]
+    with pytest.raises(InputError, match="must be a list"):
+        profile(shop, checks="never_empty", config=False)
 
 
 def test_the_same_check_twice_needs_a_name(shop):
@@ -190,7 +241,7 @@ def test_fail_on_checks_without_checks_or_in_a_quick_look(shop, capsys):
     assert main(["profile", str(shop), "--fail-on", "checks", "--quick", "--markdown", "-"]) == 2
     (shop / "relational-profiler.yml").write_text("checks:\n  - row_count: orders\n    min: 1\n", encoding="utf-8")
     d = profile(shop, quick=True).data
-    assert "5 checks were not run (totals, dates, rules, duplicates, your own checks)" in d["notices"][0]
+    assert "6 checks were not run (totals, dates, rules, duplicates, values, your own checks)" in d["notices"][0]
     assert "checks" not in d
 
 

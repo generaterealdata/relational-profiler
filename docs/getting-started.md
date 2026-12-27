@@ -41,7 +41,8 @@ files and databases are only read, never changed.
 
 ![The report for the demo shop](report-screenshot.png)
 
-The boxes at the top count what was found. Below them, from top to bottom (a section without results is left out):
+The boxes at the top count what was found, and the table under them says in which tables. Click a number in it to see only those lines of
+the list. The sections, from top to bottom (one without results is left out):
 
 | Section | What it tells you |
 |---|---|
@@ -53,6 +54,7 @@ The boxes at the top count what was found. Below them, from top to bottom (a sec
 | **Date order checks** | dates that cannot be right, such as an order before its customer signed up ([more](dates.md)) |
 | **Rules in the data** | what is true for nearly every row, and the few rows where it is not ([more](rules.md)) |
 | **Possible duplicates** | the same person or company entered twice ([more](duplicates.md)) |
+| **Values and rows that look wrong** | stand-ins such as `1900-01-01`, broken letters, one word in two spellings, copies of rows ([more](values.md)) |
 | **Personal data** | columns with names, e-mails, phone numbers and the like ([more](personal-data.md)) |
 | **Tables** | every column: its type, how many values are empty or different, the range and the most common values |
 
@@ -68,7 +70,7 @@ Start with the first line that says *Problem*. In the demo shop, one of them rea
 In plain words: five order lines belong to orders that do not exist.
 
 1. **Look at the rows.** Click "rows and SQL" at the end of the line. You see the rows, and an SQL query that lists all of
-   them, with a button to copy it.
+   them, with a button to copy it. To get the rows of every finding as files for Excel, add `--rows-out wrong_rows` to the command.
 2. **Find out why.** Usually it is one of these: the parent row was deleted, a file is incomplete or older than the others, or
    the value is written differently (`433` instead of `000433`). The report says when removing spaces or leading zeros would
    fix it.
@@ -102,6 +104,6 @@ links:
 
 **It reports something that is fine.** The same file can turn off a link, a rule or a table: see `reject` and `ignore` there.
 
-**Where next?** `relational-profiler explore FOLDER --open` shows [charts](explore.md),
-`relational-profiler docs FOLDER --open` writes [documentation](documentation.md), and [all options](options.md) are on one
-page.
+**Where next?** `relational-profiler all FOLDER --open` makes this report, [charts](explore.md) and [documentation](documentation.md) of your
+tables in one folder, `relational-profiler compare OLD NEW --open` shows [what changed](compare.md) between two versions of the data, and
+[all options](options.md) are on one page.

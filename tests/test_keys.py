@@ -1,5 +1,6 @@
 """FK discovery on small hand-made datasets with known answers, and on traps that must not become links."""
 
+from relational_profiler import profile
 from relational_profiler.columns import profile_columns
 from relational_profiler.keys import find_links, find_primary_keys
 from relational_profiler.loader import load
@@ -94,6 +95,22 @@ def test_mixed_case_and_spaces(folder):
     assert any("trimming spaces" in e for e in l.evidence)
 
 
+def test_a_large_table_is_looked_up_column_by_column(folder, monkeypatch):
+    """The same is found when the columns are asked about one after the other: 7 is 00007 or 0007 elsewhere, and "ef-3 " is ef-3."""
+    write_csv(folder, "products", ["sku", "name"], [[f"{i:05d}", f"P{i}"] for i in range(1, 21)])
+    write_csv(folder, "regions", ["region_code", "name"], [["AB-1", "A"], ["cd-2", "C"], ["ef-3", "E"]])
+    write_csv(folder, "shops", ["shop_id", "region_code"], [[str(i), ["AB-1", " ab-1", "CD-2", "ef-3 "][i % 4]] for i in range(1, 41)])
+    write_csv(folder, "sales", ["sale_id", "sku", "shop_id"], [[str(i), str(i % 20 + 1), f"{i % 40 + 1:04d}"] for i in range(1, 201)])
+    write_csv(folder, "sale_notes", ["sale_id", "note"], [[str(i * 3), f"note {i}"] for i in range(1, 60)])
+    _, _, links = discover(folder)
+    assert accepted(links) == {"shops.region_code -> regions.region_code", "sales.sku -> products.sku", "sales.shop_id -> shops.shop_id",
+                               "sale_notes.sale_id -> sales.sale_id"}
+    found = {x.child_column: x.match for x in links if x.accepted}
+    assert [found[c]["after_leading_zeros"] for c in ("sku", "shop_id", "region_code", "sale_id")] == [1.0] * 4
+    monkeypatch.setattr("relational_profiler.keys.VALUES_AT_ONCE", 1)
+    assert discover(folder)[2] == links
+
+
 def test_empty_tables(folder):
     (folder / "customers.csv").write_text("customer_id,name\n", encoding="utf-8")
     (folder / "orders.csv").write_text("order_id,customer_id\n", encoding="utf-8")
@@ -161,7 +178,7 @@ def test_shared_person_names_are_not_a_link(folder):
     l = by_id(links).get("employees.full_name -> customers.full_name")
     assert l is None or not l.accepted
     if l is not None:
-        assert l.score <= 0.5 and "neither column is named like a key" in l.guard
+        assert l.score <= 0.5 and "both columns are called 'full_name', which is not the name of a key" in l.guard
 
 
 def test_name_match_with_many_orphans_is_possible_not_inferred(folder):
@@ -306,9 +323,122 @@ def test_codes_link_to_a_table_of_codes(folder):
     write_csv(folder, "airports", ["id", "ident", "iso_country"],
               [[str(i), f"A{i:03d}", codes[i % 10] if i != 7 else "XX"] for i in range(1, 121)])
     write_csv(folder, "runways", ["id", "airport_ident"], [[str(i), f"A{i % 120 + 1:03d}"] for i in range(1, 201)])
-    from relational_profiler import profile
-
     p = profile(folder)
     assert {l["id"] for l in p.accepted_links} == {
         "airports.iso_country -> countries.code", "runways.airport_ident -> airports.ident"}
     assert [(o["child_table"], o["values"]) for o in p.orphans] == [("airports", ["XX"])]
+
+
+def items_of(folder, words, extra=0):
+    """order_items, invoice_items ...: each with the key id 1 to 40; and shipments with a column for the first of them."""
+    for w in words:
+        write_csv(folder, f"{w}_items", ["id", "what"], [[str(i), f"{w} {i}"] for i in range(1, 41)])
+    write_csv(folder, "shipments", ["id", f"{words[0]}_item_id"], [[str(i), str(i % 40 + 1 + extra)] for i in range(1, 121)])
+
+
+def test_a_worse_name_with_the_same_values_is_no_alternative(folder):
+    """order_item_id also fits the key of invoice_items, quote_items ...: nobody has to look at them."""
+    items_of(folder, ["order", "invoice", "quote", "return"])
+    _, _, links = discover(folder)
+    assert accepted(links) == {"shipments.order_item_id -> order_items.id"}
+    assert not [l for l in links if l.status == "possible"]
+    # as soon as more of the values are in another table, it is worth a look
+    items_of(folder, ["order", "invoice", "quote", "return"], extra=2)
+    write_csv(folder, "invoice_items", ["id", "what"], [[str(i), f"invoice {i}"] for i in range(1, 60)])
+    _, _, links = discover(folder)
+    assert accepted(links) == {"shipments.order_item_id -> order_items.id"}
+    assert [l.parent_table for l in links if l.status == "possible"] == ["invoice_items"]
+
+
+def test_only_a_few_possible_keys_are_listed_for_one_column(folder):
+    """item_id fits eight tables equally well: one is taken, five are listed, and the last one says that there are two more."""
+    for w in ("order", "invoice", "quote", "return", "cart", "stock", "gift", "sample"):
+        write_csv(folder, f"{w}_items", ["id", "what"], [[str(i), f"{w} {i}"] for i in range(1, 41)])
+    write_csv(folder, "shipments", ["id", "item_id"], [[str(i), str(i % 40 + 1)] for i in range(1, 121)])
+    _, _, links = discover(folder)
+    those = [l for l in links if l.child_column == "item_id"]
+    assert [l.status for l in those] == ["inferred"] + ["possible"] * 5
+    assert [l.note.endswith("; 2 more keys fit this column as well") for l in those[1:]].count(True) == 1
+
+
+def test_a_date_in_the_name_of_a_file(folder):
+    """customers_2025.csv holds customers, orders_2025_01.csv orders: the date says nothing about what the rows are."""
+    write_csv(folder, "customers_2025", ["id", "name", "created_at"], [[str(i), f"C{i}", f"2024-12-{i % 28 + 1:02d}"] for i in range(1, 41)])
+    write_csv(folder, "orders_2025_01", ["id", "customer_id", "order_date"],
+              [[str(i), str(i % 40 + 1), "2024-11-30" if i == 7 else f"2025-01-{i % 28 + 1:02d}"] for i in range(1, 121)])
+    write_csv(folder, "order_items_20250131", ["id", "order_id", "quantity"], [[str(i), str(i % 120 + 1), str(i % 5 + 1)] for i in range(1, 301)])
+    p = profile(folder)
+    assert {l["id"] for l in p.accepted_links} == {"orders_2025_01.customer_id -> customers_2025.id", "order_items_20250131.order_id -> orders_2025_01.id"}
+    assert {t["name"]: t["primary_key"]["column"] for t in p.data["tables"]} == dict.fromkeys(("customers_2025", "orders_2025_01", "order_items_20250131"), "id")
+    [d] = p.data["date_checks"]
+    assert d["id"] == "orders_2025_01.order_date >= customers_2025.created_at" and d["violations"] == 1
+
+
+def test_names_with_a_date():
+    from relational_profiler.names import called_after, made_of, table_stems, undated
+
+    for name, plain in {"customers_2025": "customers", "Sales2024": "sales", "orders_2025_01": "orders", "visits-20250131": "visits", "log_2025_01_31": "log",
+                        "orders": "orders", "iso_3166": "iso_3166", "top_100": "top_100", "2025_sales": "2025_sales", "a_2024": "a_2024",
+                        "orders_1850": "orders_1850", "q_2025": "q_2025", "orders_2025_13": "orders_2025_13"}.items():
+        assert undated(name) == plain, name
+    assert {"customer", "customers", "customers_2025"} <= table_stems("customers_2025") and "2025" not in table_stems("customers_2025")
+    assert called_after("order_items_2025", "orders_2025") == {"item"} and made_of("order_items_2025", "orders_2025")
+
+
+def test_a_code_of_another_row_in_the_same_table(folder):
+    """The course to take before this one. An airport has the same code in two columns, and refers to nothing."""
+    code = lambda i: f"{'ABCDEF'[i % 6]}C{100 + i}"
+    write_csv(folder, "courses", ["code", "title", "prerequisite_code"], [[code(i), f"Course {i}", code(i // 2) if i > 9 and i % 3 else ""] for i in range(1, 61)])
+    write_csv(folder, "airports", ["ident", "name", "gps_code"], [[code(i), f"Field {i}", code(i) if i % 5 else ""] for i in range(200, 290)])
+    _, _, links = discover(folder)
+    assert accepted(links) == {"courses.prerequisite_code -> courses.code"}
+
+
+def orders_with(folder, **columns):
+    """orders with the key 1 to 300, whose number in the shop is another one, and columns of whole numbers. A column is a function of the
+    row's number."""
+    write_csv(folder, "orders", ["id", "customer", *columns], [[str(i), f"C{i % 40}", *(f(i) for f in columns.values())] for i in range(1, 301)])
+
+
+def test_numbers_that_say_how_many_or_how_long_are_no_links(folder):
+    """All of them are among the keys of the table, as every small number is."""
+    orders_with(folder, lead_time=lambda i: i % 9 + 1, head_count=lambda i: i % 12 + 1, previous_price=lambda i: i % 50 + 3, next_day=lambda i: i % 2 + 1)
+    _, _, links = discover(folder)
+    assert not [l for l in links if l.status in ("inferred", "possible")]
+
+
+def test_words_that_do_say_a_link_into_the_same_table(folder):
+    orders_with(folder, next_order_id=lambda i: i + 1 if i < 200 else "", original_id=lambda i: i - 90 if i > 200 else "", parent=lambda i: i // 3 if i > 5 else "")
+    _, _, links = discover(folder)
+    assert accepted(links) == {f"orders.{c} -> orders.id" for c in ("next_order_id", "original_id", "parent")}
+
+
+def test_how_many_things_and_which_place(folder):
+    """orders.items counts them, tickets.seat_number is a seat: the tables items and seats have such numbers for keys."""
+    write_csv(folder, "items", ["id", "label"], [[str(i), f"Item {i}"] for i in range(1, 91)])
+    write_csv(folder, "seats", ["id", "colour"], [[str(i), "red" if i % 2 else "blue"] for i in range(1, 91)])
+    orders_with(folder, items=lambda i: i % 7 + 1)
+    write_csv(folder, "tickets", ["ticket", "seat_number", "item_id"], [[f"T{i}", str(i % 20 + 1), str(i % 88 + 1)] for i in range(1, 201)])
+    _, _, links = discover(folder)
+    assert accepted(links) == {"tickets.item_id -> items.id"}
+
+
+def test_a_column_that_the_other_table_has_too(folder):
+    """rooms.floor and halls.floor are the same kind of number: neither refers to the key of the other table."""
+    write_csv(folder, "floors", ["id", "floor_no", "colour"], [[str(i), str(i % 9), "red"] for i in range(1, 41)])
+    write_csv(folder, "rooms", ["room", "floor_no"], [[f"R{i}", str(i % 9 + 1)] for i in range(1, 121)])
+    _, _, links = discover(folder)
+    assert accepted(links) == set()
+
+
+def test_the_key_of_another_table_is_not_the_key(folder):
+    """One shipment for every order, so order_id is different in every row. The number of the shipment, which two rows share, is the key all the same."""
+    write_csv(folder, "orders", ["order_id", "total"], [[i, i * 3] for i in range(1, 301)])
+    write_csv(folder, "shipments", ["shipment_id", "order_id", "carrier"], [[7 if i == 90 else i, i + 40, "DHL"] for i in range(1, 201)])
+    write_csv(folder, "parcels", ["parcel_id", "shipment_id"], [[i, i % 180 + 1] for i in range(1, 401)])
+    p = profile(folder)
+    assert {t["name"]: t["primary_key"]["column"] for t in p.data["tables"]} == {"orders": "order_id", "parcels": "parcel_id", "shipments": "shipment_id"}
+    assert {(l["id"], l["health"]["orphans"]["rows"]) for l in p.accepted_links} == {
+        ("shipments.order_id -> orders.order_id", 0), ("parcels.shipment_id -> shipments.shipment_id", 2)}
+    assert [f["message"] for f in p.data["findings"] if f["kind"] == "repeated_key"] == [
+        "shipments.shipment_id: this is the key of shipments, but 1 value is used by more than one row (2 rows): 7"]

@@ -212,6 +212,24 @@ def test_a_daily_summary_can_be_declared_or_accepted(tmp_path, kind):
     assert fails(accepted, tmp_path, "--config", str(tmp_path / "links.yml")) == 1
 
 
+@pytest.mark.parametrize("name, status", [("daily_store_sales", "possible"), ("store_stats", "possible"), ("prices", "inferred")])
+def test_a_summary_of_each_store_and_day_is_no_parent(tmp_path, name, status):
+    """Its key is declared, and the last days are not filled in yet. A price that is missing for a day is another matter."""
+    con = sqlite3.connect(tmp_path / "shop.db")
+    con.execute(f"CREATE TABLE {name} (store_id INTEGER, sale_date TEXT, amount REAL, PRIMARY KEY (store_id, sale_date))")
+    con.execute("CREATE TABLE sales (sale_id INTEGER PRIMARY KEY, store_id INTEGER, sale_date TEXT)")
+    days = [f"2025-{m:02d}-{d:02d}" for m in (1, 2, 3) for d in range(1, 29)]
+    stores = [3, 5, 8, 13, 21]
+    con.executemany(f"INSERT INTO {name} VALUES (?, ?, ?)", [(k, d, i * 7.5 + k) for i, d in enumerate(days[:-3]) for k in stores])
+    con.executemany("INSERT INTO sales VALUES (?, ?, ?)", [(i, stores[i * 7 % 5], days[i * 13 % 84]) for i in range(1, 601)])
+    con.commit()
+    con.close()
+    p = profile(tmp_path / "shop.db")
+    link = next(x for x in p.data["links"] if x["id"] == f"sales.(store_id, sale_date) -> {name}.(store_id, sale_date)")
+    assert link["status"] == status and bool([f for f in p.data["findings"] if f["kind"] == "orphans"]) == (status == "inferred")
+    assert status == "inferred" or f"{name} is called like a summary, which is filled later than the rows it sums up" in link["note"]
+
+
 def test_ids_that_are_days_follow_the_same_rule(tmp_path):
     """day_id holds 2025-01-31: read as text, because it is named like an id."""
     for name, extra, code in (("daily_sales", "revenue", 0), ("calendar", "month", 1)):

@@ -26,6 +26,8 @@ named with `--config`. Example:
       ignore: ["customers.zip decides customers.city"]
       periods: ["contracts.employee_id: start_date to end_date"]   # one at a time for each employee
       limits: ["order_items.discount <= order_items.unit_price"]
+    values:                                         # values that look wrong, but are right
+      ignore: ["products.weight_kg placeholder -1"]
     pii:
       names: note                                   # or fail: names alone fail --fail-on pii
     checks:                                         # your own checks: see checks.py for every kind
@@ -54,9 +56,9 @@ from .loader import InputError
 
 CONFIG_NAMES = ("relational-profiler.yml", "relational-profiler.yaml")
 TOP_KEYS = {"version", "links", "totals", "dates", "where", "ignore", "settings", "pii", "rules", "duplicates",
-            "checks"}
+            "values", "checks"}
 SETTINGS = {"min_score": float, "tolerance": float, "tolerance_pct": float, "auto_totals": bool, "auto_dates": bool,
-            "auto_rules": bool, "auto_duplicates": bool}
+            "auto_rules": bool, "auto_duplicates": bool, "auto_values": bool}
 
 
 @dataclass
@@ -95,6 +97,7 @@ class Config:
     rules_periods: list[str] = field(default_factory=list)  # rules: periods: one period at a time
     rules_limits: list[str] = field(default_factory=list)  # rules: limits: a column never above another
     duplicates_ignore: list[str] = field(default_factory=list)  # duplicates: ignore: tables not searched
+    values_ignore: list[str] = field(default_factory=list)  # values: ignore: ids that are fine as they are
     checks: list[CheckSpec] = field(default_factory=list)  # your own checks
     where: dict[str, str] = field(default_factory=dict)
     ignore_tables: list[str] = field(default_factory=list)
@@ -118,7 +121,7 @@ class Config:
                 "ignored_tables": list(self.ignore_tables), "ignored_columns": list(self.ignore_columns),
                 "ignored_rules": list(self.rules_ignore), "periods": list(self.rules_periods),
                 "limits": list(self.rules_limits), "ignored_duplicates": list(self.duplicates_ignore),
-                "checks": len(self.checks)}
+                "ignored_values": list(self.values_ignore), "checks": len(self.checks)}
 
 
 def _glob(name: str, pattern: str) -> bool:
@@ -275,6 +278,11 @@ def load_config(path) -> Config:
     if not isinstance(dups, dict) or set(dups) - {"ignore"}:
         raise InputError(f"{_where(p, 'duplicates')} takes one list: ignore (tables not searched for duplicates)")
     cfg.duplicates_ignore = _str_list(dups.get("ignore"), p, "duplicates.ignore")
+
+    values = doc.get("values") or {}
+    if not isinstance(values, dict) or set(values) - {"ignore"}:
+        raise InputError(f"{_where(p, 'values')} takes one list: ignore (tables, columns, or the names of findings about values, as the report shows them)")
+    cfg.values_ignore = _str_list(values.get("ignore"), p, "values.ignore")
 
     cfg.checks = parse_checks(doc.get("checks"), _where(p, "checks"))
 

@@ -13,7 +13,7 @@ import re
 import time
 
 from .loader import InputError
-from .servers import (BATCH, FIRST_ROWS, TUPLE_BATCH, ColumnDef, Rel, Server, TimeUp, driver, only_select, within)
+from .servers import (BATCH, FIRST_ROWS, TOO_SMALL, TUPLE_BATCH, ColumnDef, Rel, Server, TimeUp, again, driver, only_select, with_names, within)
 
 READ_ONLY = "SET TRANSACTION READ ONLY"
 WHOLE = "/*+ FULL(t) */ "  # read the table, not an index: the count and the rows must come from the same blocks
@@ -25,9 +25,11 @@ AS_TEXT = {"XMLTYPE": "t.{}.getClobVal()", "JSON": "JSON_SERIALIZE(t.{} RETURNIN
 
 class Oracle(Server):
     kind = "oracle"
+    alive = "SELECT 1 FROM DUAL"
 
     def __init__(self, u, opts):
         self.seconds, self.opts = opts.timeout, opts
+        self.far: set[tuple[str, str]] = set()  # tables with days that Python does not know
         sid = u.options.get("sid")
         service = None if sid else u.options.get("service_name") or u.database
         if not (sid or service):
@@ -150,12 +152,19 @@ class Oracle(Server):
                 out.append(("f", owner, table, cols, to_owner, to_table, columns.get((to_owner, to_name), [])))
         return out
 
+    def days_as_text(self, rel: Rel) -> bool:
+        new = (rel.schema, rel.name) not in self.far
+        self.far.add((rel.schema, rel.name))
+        return new
+
     def _columns(self, rel: Rel) -> str:
-        parts = []
+        parts, far = [], (rel.schema, rel.name) in self.far
         for c in rel.columns:
             q, base = self.ident(c.name), c.type.split("(")[0]
             if base in AS_TEXT:
                 parts.append(f"{AS_TEXT[base].format(q)} AS {q}")
+            elif far and base in ("DATE", "TIMESTAMP"):
+                parts.append(f"{_day_as_text(f't.{q}', c.type)} AS {q}")
             elif "WITH" in c.type and "TIME ZONE" in c.type:  # the driver drops the zone, so ask for UTC
                 parts.append(f"CAST(SYS_EXTRACT_UTC(t.{q}) AS TIMESTAMP(6)) AS {q}")
             elif not re.match(r"(N?VARCHAR2?|N?CLOB|BLOB|LONG|RAW|NUMBER|FLOAT|BINARY_|DATE|TIMESTAMP|INTERVAL|U?ROWID|BOOLEAN)",
@@ -165,12 +174,32 @@ class Oracle(Server):
                 parts.append(f"t.{q}")
         return ", ".join(parts)
 
-    def _rows(self, sql: str):
+    def _rows(self, sql: str, names: list | None = None):
+        """The rows in batches. names: is filled with the names of the columns."""
         with self.con.cursor() as cur:
             cur.arraysize = cur.prefetchrows = BATCH
             self._send(cur, sql)
+            if names is not None:
+                names += [d[0] for d in cur.description]
             while rows := cur.fetchmany(BATCH):
                 yield rows
+
+    def query(self, sql: str, most: int):
+        return with_names(self._rows, self._with_days_as_text(sql) if self.far else sql, self.seconds)
+
+    def _with_days_as_text(self, sql: str) -> str:
+        db, types = self.oracledb, {}
+        try:
+            with self.con.cursor() as cur:
+                self._send(cur, f"SELECT * FROM ({sql}) WHERE 1 = 0")
+                types = {d[0]: d[1] for d in cur.description}
+        except db.DatabaseError:  # two of its columns have one name
+            self.recover()
+            return sql
+        days = {db.DB_TYPE_DATE: "DATE", db.DB_TYPE_TIMESTAMP: "TIMESTAMP", db.DB_TYPE_TIMESTAMP_TZ: "TIMESTAMP WITH TIME ZONE",
+                db.DB_TYPE_TIMESTAMP_LTZ: "TIMESTAMP WITH LOCAL TIME ZONE"}
+        names = [(self.ident(name), days.get(typ)) for name, typ in types.items()]
+        return f"SELECT {', '.join(f'{_day_as_text(q, typ)} AS {q}' if typ else q for q, typ in names)} FROM ({sql})"
 
     def stream(self, rel: Rel, limit: int | None, sample: str = ""):
         first = f" WHERE ROWNUM <= {int(limit)}" if limit else ""
@@ -179,13 +208,15 @@ class Oracle(Server):
 
     def random_sample(self, rel: Rel, n: int, pk: str | None):
         try:
-            clause, pct = self._paged_sample(rel, n, "SAMPLE BLOCK ({}, 1) SEED (42)", 0.000001, WHOLE)  # 1: single blocks, not runs
+            pages = self._paged_sample(rel, n, "SAMPLE BLOCK ({}, 1) SEED (42)", 0.000001, WHOLE)  # 1: single blocks, not runs
         except self.oracledb.DatabaseError as exc:
             if "DPY-4024" in str(exc) or "DPY-4011" in str(exc):  # out of time, not a table that cannot be sampled
                 raise
             self.recover()
-            return self.stream(rel, n), f"{FIRST_ROWS}: Oracle cannot pick random blocks of this table"
-        return self.stream(rel, n, clause), f"SAMPLE BLOCK ({pct:.3g}%): random blocks of the table"
+            return None, f"{FIRST_ROWS}: Oracle cannot pick random blocks of this table"
+        if pages is None:
+            return None, TOO_SMALL
+        return self.stream(rel, n, pages[0]), f"SAMPLE BLOCK ({pages[1]:.3g}%): random blocks of the table"
 
     def index_columns(self, rel: Rel) -> list[list[str]]:
         groups: dict = {}
@@ -197,7 +228,7 @@ class Oracle(Server):
             groups.setdefault((owner, name), []).append(col)
         return list(groups.values())
 
-    def find(self, rel: Rel, columns: list[str], tuples: list[tuple]) -> set[tuple]:
+    def find(self, rel: Rel, columns: list[str], tuples: list[tuple], twice: bool = False) -> set[tuple]:
         defs = [rel.column(c) for c in columns]
         asked: dict = {}  # as the server compares them (the number 5 for "5") -> the tuples as given
         for t in tuples:
@@ -216,20 +247,22 @@ class Oracle(Server):
                                             else f":{n + i + 1}" for i, d in enumerate(defs)) + ")")
                 n += len(defs)
             left = f"({names})" if len(defs) > 1 else names
-            hits += self.all(f"SELECT DISTINCT {shown} FROM {self.full_name(rel)} WHERE {left} IN ({', '.join(rows)})",
+            hits += self.all(f"SELECT DISTINCT {shown} FROM {self.full_name(rel)} WHERE {left} IN ({', '.join(rows)}){again(names, twice)}",
                              [v for t in part for v in t])
         return {t for h in hits for t in asked.get(tuple(h), ())}
-
-    def recover(self) -> None:
-        try:
-            self.con.rollback()
-            self._begin()
-        except self.oracledb.Error:
-            self._connect()
 
 
 def _text(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def _day_as_text(x: str, typ: str) -> str:
+    """2025-01-31 10:00:00, 0044-03-15 00:00:00 BC; a time with a time zone in UTC, where the last day of the calendar can be the one after it."""
+    zoned = "TIME ZONE" in typ
+    here = f"SYS_EXTRACT_UTC({x})" if zoned else x
+    text = f"TO_CHAR({here}, 'YYYY-MM-DD HH24:MI:SS')" if typ == "DATE" else f"RTRIM(RTRIM(TO_CHAR({here}, 'YYYY-MM-DD HH24:MI:SS.FF6'), '0'), '.')"
+    text += f" || CASE WHEN EXTRACT(YEAR FROM {here}) < 1 THEN ' BC' END"
+    return f"CASE WHEN {x} > TIMESTAMP '9999-12-31 23:59:59.999999 +00:00' THEN '10000-01-01 00:00:00' ELSE {text} END" if zoned else text
 
 
 def _type_text(typ: str, chars, precision, scale, size) -> str:

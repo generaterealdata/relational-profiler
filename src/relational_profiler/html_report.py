@@ -9,26 +9,36 @@ from __future__ import annotations
 
 import html
 
-from .util import column_type, n_of, not_run, orphans_clean, percent
+from .util import column_type, group_keys, n_of, not_run, orphans_clean, percent
 from .duplicates import NOT_SEARCHED
 from .health import NO_ROWS
+from .exports import key_found, key_origin
 from .keys import ACCEPTED_STATUSES
 from .erd import linked_tables, mermaid, problem_tables, svg, table_anchors
 from .brand import docs_url, finding_docs_url
-from .page import ZOOM, ZOOM_JS, page, tips_html
+from .page import ZOOM, ZOOM_JS, also, page, tips_html
+from .parts import said_of
 from .pii import LABELS
 
 e = html.escape
 MAX_CELL = 48
 SEVERITY = {"problem": "Problem", "warning": "Check", "note": "Note"}  # how a finding is labelled
-ORIGIN = {"declared": "declared", "inferred": "found in the data"}  # where a key comes from
 CROWDED_TABLES = 12  # more linked tables than this: offer "show only tables with problems"
+MANY_FINDINGS = 8  # more findings than this: say which tables they are in, and offer to filter them
+FIRST_TABLES = 12  # of the tables with findings; the others are a click away
+FIRST_FINDINGS = {"warning": 10, "note": 3}  # of each kind, in a long list; the others are a click away. Problems are always all there
+LINKS_SHOWN = 8  # of the declared links, and of those found only in the data; the broken ones come first
+# what a finding is about, for the filter: a name for the group, and the kinds in it
+TOPICS = {"Links": ("orphans", "self_pointing", "cycle", "possible_links", "no_declared_links", "link_table", "other_part"),
+          "Keys": ("declared_key_broken", "repeated_key", "no_key"), "Totals": ("totals",), "Dates": ("dates", "dates_meaning"),
+          "Rules": ("rule", "design"), "Duplicates": ("duplicates",), "Values": ("values", "lines"),
+          "Personal data": ("pii", "pii_possible", "secret"), "Your checks": ("check", "check_warning")}
+READING = "Reading"  # everything else: what was not read, read in part, or not checked
+TOPIC_OF = {kind: topic for topic, kinds in TOPICS.items() for kind in kinds}
 
 
 def _int(n) -> str:
     return "-" if n is None else f"{n:,}"
-
-
 
 
 def _num(x) -> str:
@@ -80,7 +90,15 @@ def _spark(hist: dict | None) -> str:
         label = f"{b['from']}" if hist.get("per_value") else f"{b['from']} to {b['to']}"
         bars.append(f'<rect x="{i * bw + 0.5:.1f}" y="{h - bh:.1f}" width="{max(bw - 1, 1):.1f}" height="{bh:.1f}">'
                     f'<title>{e(label)}: {b["count"]:,}</title></rect>')
-    return f'<svg class="spark" viewBox="0 0 {w} {h}" width="{w}" height="{h}">{"".join(bars)}</svg>'
+    out = " and ".join(f"{hist[k]:,} {when}" for k, when in (("below", "before the year 1000"), ("above", "after 2199")) if hist.get(k))
+    return (f'<svg class="spark" viewBox="0 0 {w} {h}" width="{w}" height="{h}">{"".join(bars)}</svg>'
+            + (f'<div class="muted">without {out}</div>' if out else ""))
+
+
+def _sql_box(box: str, sql: str | None) -> str:
+    """SQL, with a button that copies it."""
+    return "" if not sql else (f'<div class="sql"><button type="button" class="copy" data-target="{box}">Copy</button>'
+                               f'<pre id="{box}">{e(sql)}</pre></div>')
 
 
 # ------------------------------------------------------------------ sections
@@ -114,8 +132,18 @@ def tiles(d: dict) -> list[tuple]:
     totals = d["totals"]
     dates = [r for r in d.get("date_checks") or [] if not r.get("likely_meaning_differs")]
     rules = [f for f in d["findings"] if f["kind"] == "rule"]
-    dups = [f for f in d["findings"] if f["kind"] == "duplicates"]
-    extra = sum(f["rows"] for f in dups)
+
+    def rows_in(name, label, kinds, one, many, off):
+        """A tile that counts the rows of all findings of these kinds, and the tables they are in."""
+        found = [f for f in d["findings"] if f["kind"] in kinds]
+        if name in skipped and not found:
+            return label, "-", f"not checked: {skipped[name]}", ""
+        if off:
+            return label, "-", "switched off", ""
+        n = sum(f.get("rows") or 0 for f in found)
+        return (label, _int(n), f"{one if n == 1 else many} in {n_of(len({f['table'] for f in found}), 'table')}" if found else "none found",
+                "warn" if found else "ok")
+
     return [
         ("Tables", _int(s["tables"]), f"{n_of(s['columns'], 'column')}, {n_of(s['rows'], 'row')}", ""),
         ("Links", _int(found), ", ".join(
@@ -131,10 +159,9 @@ def tiles(d: dict) -> list[tuple]:
         check("rules", "Rule exceptions", sum(f["rows"] for f in rules), len(rules),
               s.get("rules", 0) if d.get("rules") or d["settings"].get("auto_rules", True) else None, "rule",
               "no rules found"),
-        ("Duplicates", "-", f"not checked: {skipped['duplicates']}", "") if "duplicates" in skipped else
-        ("Duplicates", "-", "switched off", "") if d.get("duplicates") is None else
-        ("Duplicates", _int(extra),
-         f"extra {'row' if extra == 1 else 'rows'} in {n_of(len(dups), 'table')}" if dups else "none found", "warn" if dups else "ok"),
+        rows_in("duplicates", "Duplicates", ("duplicates",), "extra row", "extra rows", d.get("duplicates") is None),
+        rows_in("values", "Odd values", ("values", "repeated_key"), "row", "rows",
+                not d["settings"].get("auto_values") and not d.get("value_checks")),
     ] + _own_tile(d, skipped)
 
 
@@ -156,25 +183,26 @@ def _doc(slug: str) -> str:
 
 
 def _overview(d: dict) -> str:
-    out = ['<section id="overview"><div class="tiles">']
-    for label, value, sub, tone in tiles(d):
+    boxes = tiles(d)
+    out = [f'<section id="overview"><div class="tiles{" nine" if len(boxes) > 8 else ""}">']
+    for label, value, sub, tone in boxes:
         out.append(f'<div class="tile {tone}"><div class="tlabel">{label}</div><div class="tvalue">{value}</div>'
                    f'<div class="tsub">{e(sub)}</div></div>')
     out.append("</div>")
-    if d.get("declared_vs_found"):
-        out.append(_declared_vs_found(d))
     if d.get("baseline"):
         out.append(_baseline(d["baseline"]))
     out.append('<h2>What needs attention</h2>')
-    if all(f["message"] in (d.get("notices") or []) for f in d["findings"]):
+    listed = [f for f in d["findings"] if f["message"] not in (d.get("notices") or [])]  # those are at the very top of the page
+    if not listed:
         out.append('<p class="empty">' + ("Nothing in what was checked." if d.get("notices") or orphans_clean(d, False) != "none" else
                    "Nothing: every link resolves and no checks raised a warning.") + '</p>')
     else:
         places, explained = _finding_places(d), set()
-        out.append('<ul class="findings">')
-        for f in d["findings"]:
-            if f["message"] in (d.get("notices") or []):
-                continue  # already at the very top of the page
+        if len(listed) > MANY_FINDINGS:
+            out.append(_where_to_look(d, listed))
+        rest, folds = _folded(listed)
+        out.append('<ul class="findings" id="findings">')
+        for i, f in enumerate(listed):
             sev = f["severity"]
             label = SEVERITY[sev]
             place = places.get((f["kind"], f.get("link") or f.get("check") or f.get("rule")))
@@ -183,11 +211,76 @@ def _overview(d: dict) -> str:
             if doc and doc not in explained:  # once per kind of finding; the section titles have it too
                 explained.add(doc)
                 go += f' <a class="docs" href="{e(doc)}" rel="noopener">What is this?</a>'
-            out.append(f'<li class="{sev}"><span class="sev">{label}</span><span>{e(f["message"])}{go}</span></li>')
+            more = f' data-rest="{rest[i]}"' if i in rest else ""
+            out.append(f'<li class="{sev}" data-topic="{TOPIC_OF.get(f["kind"], READING)}" data-table="{e(f.get("table") or "")}"{more}>'
+                       f'<span class="sev">{label}</span><span class="said">{e(f["message"])}{go}</span></li>')
+            if i in folds:
+                out.append(f'<li class="fold" data-rest="{folds[i][0]}" hidden><span class="sev"></span><button type="button" class="topic">'
+                           f'{folds[i][1]:,} more like these</button></li>')
         out.append("</ul>")
     out.append(tips_html(d))
+    if d.get("declared_vs_found"):
+        out.append(_declared_vs_found(d))
     out.append("</section>")
     return "\n".join(out)
+
+
+def _folded(findings: list[dict]) -> tuple[dict[int, int], dict[int, tuple[int, int]]]:
+    """In a long list: {place of a finding that is a click away: number of its kind}, {place after which the button stands: (number of the
+    kind, how many)}."""
+    kinds: dict[tuple, list[int]] = {}
+    for i, f in enumerate(findings):
+        kinds.setdefault((f["severity"], f["kind"]), []).append(i)
+    rest, folds = {}, {}
+    for n, ((severity, _), places) in enumerate(kinds.items()):
+        first = FIRST_FINDINGS.get(severity, len(places))
+        if len(findings) > MANY_FINDINGS and len(places) > first + 2:
+            rest.update({i: n for i in places[first:]})
+            folds[places[-1]] = n, len(places) - first
+    return rest, folds
+
+
+def _where_to_look(d: dict, findings: list[dict]) -> str:
+    """How many findings each table has of each kind, and a filter for the list below."""
+    topics, tables = {}, {}
+    for f in findings:
+        topic = TOPIC_OF.get(f["kind"], READING)
+        topics[topic] = topics.get(topic, 0) + 1
+        if f.get("table"):
+            tables.setdefault(f["table"], {}).setdefault(topic, []).append(f["severity"])
+    order = [x for x in (*TOPICS, READING) if x in topics]
+    levels = list(SEVERITY)
+    sizes, anchors = {t["name"]: t["rows"] for t in d["tables"]}, table_anchors(d)
+
+    def weight(table: str) -> tuple:
+        said = [s for found in tables[table].values() for s in found]
+        return tuple(-said.count(x) for x in levels)
+
+    out = []
+    if len(tables) > 1:
+        heads = [x for x in order if any(x in found for found in tables.values())]
+        rows = []
+        for name in sorted(tables, key=weight):
+            cells = []
+            for x in heads:
+                found = tables[name].get(x)
+                worst = min(found, key=levels.index) if found else ""
+                cells.append('<td class="num">' + (f'<button type="button" class="{worst}" data-topic="{x}" data-table="{e(name)}" title="Show '
+                             f'{"it" if len(found) == 1 else "them"}">{len(found)}</button>' if found else "") + "</td>")
+            place = f'<a href="#{anchors[name]}">{e(name)}</a>' if name in anchors else e(name)
+            rows.append(f'<tr><td>{place}</td><td class="num muted">{_int(sizes.get(name))}</td>{"".join(cells)}</tr>')
+        out.append('<div class="scroll"><table class="grid small where"><thead><tr><th>Findings in</th><th class="num">Rows</th>'
+                   + "".join(f'<th class="num">{x}</th>' for x in heads) + f'</tr></thead><tbody>{"".join(rows[:FIRST_TABLES])}</tbody>'
+                   + (f'<tbody id="moretables" hidden>{"".join(rows[FIRST_TABLES:])}</tbody>' if len(rows) > FIRST_TABLES else "") + "</table></div>")
+        if len(rows) > FIRST_TABLES:
+            out.append(f'<button type="button" class="topic" id="alltables">All {len(rows)} tables with findings</button>')
+    buttons = "".join(f'<button type="button" class="topic" data-topic="{x}">{x} <span>{topics[x]}</span></button>' for x in order)
+    choice = "".join(f'<option value="{e(x)}">{e(x)}</option>' for x in sorted(tables, key=str.lower))
+    out.append(f'<div class="filter find"><button type="button" class="topic on" data-topic="">All <span>{len(findings)}</span></button>{buttons}'
+               f'<select id="findtable" aria-label="Table"><option value="">all tables</option>{choice}</select>'
+               '<input type="search" id="findtext" placeholder="Column or word" aria-label="Filter the findings by a word"></div>'
+               '<p class="empty" id="findnone" hidden>No finding fits this filter.</p>')
+    return "".join(out)
 
 
 def _declared_vs_found(d: dict) -> str:
@@ -203,24 +296,32 @@ def _declared_vs_found(d: dict) -> str:
                if l["health"] and l["health"]["orphans"].get("not_checked_reason") == NO_ROWS}
     broken = {x["link"]: x["orphan_rows"] for x in v["declared_broken"]}
     cols = []
+
+    def listed(items: list[str], word: str) -> str:
+        """The first ones, and the others a click away."""
+        more = "".join(items[LINKS_SHOWN:])
+        return f'<ul class="facts">{"".join(items[:LINKS_SHOWN])}</ul>' + (
+            f'<details><summary class="small muted">and {len(items) - LINKS_SHOWN} more {word}</summary><ul class="facts">{more}</ul></details>' if more else "")
+
     if v["declared"]:
-        body = "".join(item(x, f' <span class="bad-text">{n_of(broken[x], "orphan row")}</span>' if x in broken else
+        first = sorted(v["declared"], key=lambda x: (x not in broken, x not in no_rows and x not in v["declared_not_checked"]))
+        body = listed([item(x, f' <span class="bad-text">{n_of(broken[x], "orphan row")}</span>' if x in broken else
                             ' <span class="muted">(not checked: no rows)</span>' if x in no_rows else
                             ' <span class="muted">(not counted: parent sampled)</span>'
                             if x in v["declared_not_checked"] else ' <span class="ok-text">ok</span>')
-                       for x in v["declared"])
+                       for x in first], "links")
         cols.append(f'<div><h4>Declared in the database <span class="count">{len(v["declared"])}</span></h4>'
-                    f'<p class="small muted">{len(broken)} broken by the data</p><ul class="facts">{body}</ul></div>')
+                    f'<p class="small muted">{len(broken)} broken by the data</p>{body}</div>')
     else:
         cols.append('<div><h4>Declared in the database <span class="count">0</span></h4><p class="small muted">'
                     'The database declares no foreign keys: every link below was found from the data alone.</p></div>')
     found = v["found_only_in_data"]
-    body = "".join(item(x["link"], f' <span class="muted">score {x["score"]:.2f}</span>'
+    body = listed([item(x["link"], f' <span class="muted">score {x["score"]:.2f}</span>'
                         + (f' <span class="bad-text">{n_of(x["orphan_rows"], "orphan row")}</span>'
                            if x["orphan_rows"] else ""))
-                   for x in found) or '<li class="muted">none</li>'
+                   for x in sorted(found, key=lambda x: not x["orphan_rows"])] or ['<li class="muted">none</li>'], "links")
     cols.append(f'<div><h4>Found only in the data <span class="count">{len(found)}</span></h4>'
-                f'<p class="small muted">links the database does not declare</p><ul class="facts">{body}</ul></div>')
+                f'<p class="small muted">links the database does not declare</p>{body}</div>')
     if v["configured"]:
         body = "".join(item(x) for x in v["configured"])
         cols.append(f'<div><h4>From the links file <span class="count">{len(v["configured"])}</span></h4>'
@@ -270,8 +371,41 @@ def _finding_places(d: dict) -> dict[tuple, tuple]:
     add("rule", _broken_rules(rules), "rule")
     add("design", [r for r in rules if r["kind"] in DESIGN_KINDS], "hint")
     add("duplicates", d.get("duplicates") or [], "dup")
+    for kind in ("values", "repeated_key"):
+        add(kind, d.get("value_checks") or [], "value")
     for kind in ("check", "check_warning", "not_checked"):
         add(kind, d.get("checks") or [], "check")
+    return out
+
+
+def about_columns(d: dict) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """(table, column) -> [(the HTML id of the card, what was found)], for the page with the charts."""
+    out: dict[tuple, list] = {}
+
+    def add(table, columns, anchor, text):
+        for c in columns:
+            out.setdefault((table, c), []).append((anchor, text))
+
+    anchors = link_anchors(d)
+    for l in d["links"]:
+        n = ((l["health"] or {}).get("orphans") or {}).get("rows")
+        if n and l["status"] in ACCEPTED_STATUSES:
+            child = l["child"]
+            add(child["table"], child.get("columns") or [child["column"]], anchors[l["id"]],
+                f"{n_of(n, 'row')} {'points' if n == 1 else 'point'} to no row of {l['parent']['table']}")
+    for i, r in enumerate(d["totals"]):
+        if r["mismatches"]:
+            add(r["parent"]["table"], [r["parent"]["column"]], f"total-{i}", f"not {r['id'].split(' = ', 1)[1]} in {n_of(r['mismatches'], 'row')}")
+    for i, r in enumerate(d.get("date_checks") or []):
+        if r["violations"]:
+            add(r["later"]["table"], [r["later"]["column"]], f"date-{i}", r["summary"])
+    for i, r in enumerate(_broken_rules(d.get("rules") or [])):
+        if r["confidence"] == "high":
+            says = f"not {r['id'].split(' is ', 1)[1]} in {n_of(r['exceptions'], 'row')}" if r["kind"] == "kept_date" else r["summary"]
+            add(r["table"], r["columns"][:1], f"rule-{i}", says)
+    for i, r in enumerate(d.get("value_checks") or []):
+        if r["confidence"] == "high" and len(r["columns"]) == 1:
+            add(r["table"], r["columns"], f"value-{i}", r["summary"])
     return out
 
 
@@ -389,8 +523,9 @@ def _link_row(l: dict, anchors: dict, ids: dict, files: dict | None = None) -> s
             facts.append(f"parent rows with children: not known ({e(l['parent']['table'])} and "
                          f"{e(l['child']['table'])} were both read as samples)")
         else:
-            facts.append(f"{_int(jc['parents_with_children'])} of {n_of(jc['parent_keys'] or 0, 'parent row')} "
-                         f"{'has' if jc['parents_with_children'] == 1 else 'have'} children ({percent(jc['share'])})")
+            of = f"{_int(jc['parents_with_children'])} of {n_of(jc['parent_keys'] or 0, 'parent row')}" if jc["share"] is not None \
+                else n_of(jc["parents_with_children"], "parent row")
+            facts.append(f"{of} {'has' if jc['parents_with_children'] == 1 else 'have'} children" + (f" ({percent(jc['share'])})" if jc["share"] is not None else ""))
         if o.get("checked_on_server"):
             facts.append(f"{e(l['parent']['table'])} was read as a sample: the child's values were looked up in "
                          f"{e(l['parent']['table'])}.{e(l['parent']['column'])} on the server, through its index")
@@ -414,6 +549,9 @@ def _link_row(l: dict, anchors: dict, ids: dict, files: dict | None = None) -> s
             if o["fixed_by_leading_zeros"] > o["fixed_by_trim_and_case"]:
                 facts.append(f"{n_of(o['fixed_by_leading_zeros'], 'orphan row')} would match if leading zeros were "
                              f"ignored")
+        if x := o.get("in_other_parts"):
+            facts.append(f"{n_of(x['rows'], 'row')} with a value that is not in {e(l['parent']['table'])}, but in {e(said_of(x['tables'], 5))}: "
+                         f"{'other parts or versions' if len(x['tables']) > 1 else 'another part or version'} of the same table")
         out.append('<ul class="facts">' + "".join(f"<li>{x}</li>" for x in facts) + "</ul>")
         if o["samples"]:
             out.append('<p class="samples">Orphan values: ' + ", ".join(
@@ -445,9 +583,8 @@ def _fix_block(l: dict, o: dict, lid: str, files: dict | None = None) -> str:
             hint = (f" For the files themselves, in DuckDB write the file name in quotes in place of a table name: "
                     f"<code>FROM '{e(files[ct])}' AS c</code>.")
         out.append(f'<p class="small muted">Every such row, in plain SQL that runs in SQLite, DuckDB and PostgreSQL.'
-                   f'{hint} <code>--orphans-out FOLDER</code> writes them to CSV files.</p>')
-        out.append(f'<div class="sql"><button type="button" class="copy" data-target="{lid}-sql">Copy</button>'
-                   f'<pre id="{lid}-sql">{e(o["sql"])}</pre></div>')
+                   f'{hint} <code>--rows-out FOLDER</code> writes the rows of every finding to CSV files.</p>')
+        out.append(_sql_box(f"{lid}-sql", o["sql"]))
     out.append("</div>")
     return "\n".join(out)
 
@@ -455,7 +592,7 @@ def _fix_block(l: dict, o: dict, lid: str, files: dict | None = None) -> str:
 def _links(d: dict) -> str:
     anchors = table_anchors(d)
     ids = link_anchors(d)
-    files = {t["name"]: t["source"] for t in d["tables"] if t["format"] in ("csv", "parquet")}
+    files = {t["name"]: t["source"] for t in d["tables"] if t["format"] in ("csv", "parquet") and not t["source"].endswith(")")}  # not "orders/ (12 csv files)"
     acc = [l for l in d["links"] if l["status"] in ACCEPTED_STATUSES]
     poss = [l for l in d["links"] if l["status"] == "possible"]
     rej = [l for l in d["links"] if l["status"] == "rejected"]
@@ -506,7 +643,12 @@ def _dates(d: dict) -> str:
     if not checks:
         out.append('<p class="empty">No date pairs were found to compare. Name them in the links file under '
                    '<code>dates:</code>, e.g. <code>orders.order_date &gt;= customers.signup_date</code>.</p>')
-    for i, r in enumerate(checks):
+    cards, fine = _problems_first(checks, "violations")
+    other = [(i, r) for i, r in cards if r.get("likely_meaning_differs")]  # after the others, and closed
+    for i, r in [x for x in cards if x not in other] + other:
+        if other and i == other[0][0]:
+            out.append('<details class="card maybe"><summary><strong>One of the two dates probably means something else</strong> '
+                       f'<span class="count">{len(other)}</span></summary>')
         bad = bool(r["violations"])
         out.append(f'<div class="card total{" warn" if bad else ""}" id="date-{i}">')
         out.append(f'<div class="total-head"><code>{e(r["id"])}</code><span class="muted">'
@@ -528,26 +670,48 @@ def _dates(d: dict) -> str:
                 out.append(f'<tr><td>{value_html(w["key"])}</td><td>{value_html(w["later"])}</td><td>{value_html(w["earlier"])}</td>'
                            f'<td class="num">{_num(days)}</td></tr>')
             out.append("</tbody></table></div>")
-        if r["sql"]:
-            out.append(f'<div class="sql"><button type="button" class="copy" data-target="date-sql-{i}">Copy</button>'
-                       f'<pre id="date-sql-{i}">{e(r["sql"])}</pre></div>')
+        out.append(_sql_box(f"date-sql-{i}", r["sql"]))
         out.append("</div>")
+    out.append("</details>" * bool(other))
+    out.append(_fine_ones(fine, "date", "In order in every row"))
     out.append("</section>")
     return "\n".join(out)
+
+
+FEW = 3  # so many checks without a problem get a card of their own; more become one closed list
+
+
+def _problems_first(checks: list[dict], what: str) -> tuple[list, list]:
+    """(number, check) for the cards, those with a problem first, and for the closed list of the others."""
+    bad = [(i, r) for i, r in enumerate(checks) if r[what]]
+    fine = [(i, r) for i, r in enumerate(checks) if not r[what]]
+    return (bad + fine, []) if len(fine) <= FEW else (bad, fine)
+
+
+def _fine_ones(fine: list, name: str, title: str) -> str:
+    if not fine:
+        return ""
+    return (f'<details class="card maybe"><summary><strong>{title}</strong> <span class="count">{len(fine)}</span></summary>'
+            '<div class="scroll"><table class="grid small"><thead><tr><th>Check</th><th>Result</th><th>Along</th></tr></thead><tbody>'
+            + "".join(f'<tr id="{name}-{i}"><td><code>{e(r["id"])}</code></td><td>{e(r["summary"])}</td>'
+                      f'<td class="muted">{e(r["link"] or "inside one table")}</td></tr>' for i, r in fine) + "</tbody></table></div></details>")
 
 
 RULE_KIND_LABELS = {"column_rule": "one column decides another", "conditional": "filled depending on a status",
                     "derived": "computed from other columns", "date_order": "date order",
                     "overlap": "overlapping periods", "row_limit": "limit inside a row",
-                    "rare_value": "rare spelling", "copied_column": "copied from the parent row",
-                    "code_list": "list of codes"}
+                    "rare_value": "rare spelling", "state_rows": "a status and the rows that go with it",
+                    "no_rows": "no rows in another table", "two_rows": "more than one row in another table",
+                    "kept_date": "a date kept from another table", "loop": "rows in a circle",
+                    "copied_column": "copied from the parent row", "code_list": "list of codes"}
 
 
-def _examples_table(rows: list[dict]) -> str:
+def _examples_table(rows: list[dict], names: dict | None = None) -> str:
+    """names: what stands at the head of a column, where the name in the JSON says less."""
     if not rows:
         return ""
-    heads = list(rows[0])
-    out = ['<div class="scroll"><table class="grid small"><thead><tr>' + "".join(f"<th>{e(h.replace('_', ' '))}</th>" for h in heads)
+    heads = [h for h in rows[0] if h != "key" or any(r.get(h) is not None for r in rows)]  # a table without a key
+    out = ['<div class="scroll"><table class="grid small"><thead><tr>' + "".join(f"<th>{e((names or {}).get(h, h).replace('_', ' '))}</th>" for h in heads)
            + "</tr></thead><tbody>"]
     for r in rows:
         out.append("<tr>" + "".join(f"<td>{value_html(r.get(h))}</td>" for h in heads) + "</tr>")
@@ -567,8 +731,9 @@ def _rules(d: dict) -> str:
     out = ['<section id="rules"><h2>Rules in the data' + _doc("rules") + '</h2>',
            '<p class="lead">Rules the rows (almost) always follow, found in the data: one column deciding another '
            '(a postal code and its city), a column filled depending on a status, a column computed from others, dates '
-           'in order, one period at a time (contracts, prices), limits inside a row (a discount above the price), and '
-           'rare misspellings. Confidence <strong>high</strong> means the column names back up what the '
+           'in order, one period at a time (contracts, prices), limits inside a row (a discount above the price), '
+           'rare misspellings, and what one table says about another (a paid order has a payment). '
+           'Confidence <strong>high</strong> means the column names back up what the '
            'values show; only those count for <code>--fail-on rules</code>. Advice, not an error: list a rule that is '
            'fine as it is under <code>rules: ignore:</code> in the links file.</p>']
     if not rules:
@@ -582,11 +747,9 @@ def _rules(d: dict) -> str:
         out.append(f'<p class="small">Rule: {e(r["rule"])}</p>')
         out.append('<ul class="facts muted">' + "".join(f"<li>{e(x)}</li>" for x in r["evidence"]) + "</ul>")
         if r["examples"]:
-            out.append('<h4 class="sub">Examples</h4>' + _examples_table(r["examples"]))
-        if r["sql"]:
-            out.append(f'<div class="sql"><button type="button" class="copy" data-target="rule-sql-{i}">Copy</button>'
-                       f'<pre id="rule-sql-{i}">{e(r["sql"])}</pre></div>')
-        out.append("</div>")
+            a, b = r["columns"][:2] if r["kind"] == "column_rule" else ("", "")
+            out.append('<h4 class="sub">Examples</h4>' + _examples_table(r["examples"], {"value": a, "usual": f"usual {b}", "other": f"other {b}"} if a else None))
+        out.append(_sql_box(f"rule-sql-{i}", r["sql"]) + "</div>")
     if holding:
         out.append('<h3>Rules that hold in every row</h3><div class="scroll"><table class="grid small"><thead><tr><th>Rule</th><th>Kind</th>'
                    '<th>Confidence</th><th class="num">Rows checked</th></tr></thead><tbody>')
@@ -601,10 +764,7 @@ def _rules(d: dict) -> str:
             item = f"<strong>{e(r['rule'])}</strong>: {e(r['summary'])}. {e('; '.join(r['evidence']))}."
             if r["examples"]:
                 item += _examples_table(r["examples"])
-            if r["sql"]:
-                item += (f'<div class="sql"><button type="button" class="copy" data-target="hint-sql-{j}">Copy</button>'
-                         f'<pre id="hint-sql-{j}">{e(r["sql"])}</pre></div>')
-            out.append(f'<li id="hint-{j}">{item}</li>')
+            out.append(f'<li id="hint-{j}">{item}{_sql_box(f"hint-sql-{j}", r["sql"])}</li>')
         out.append("</ul>")
     out.append("</section>")
     return "\n".join(out)
@@ -656,16 +816,57 @@ def _duplicates(d: dict) -> str:
             out.append(f'<div class="scroll"><table class="grid small"><thead><tr><th>{e(r["table"])}.{key}</th><th>How they match</th>'
                        f'<th>Confidence</th></tr></thead><tbody>')
             for g in r["groups"]:
-                keys = ", ".join(str(k) for k in g["keys"]) if g["keys"] else n_of(g["rows"], "row")
+                keys = group_keys(g, 30) if g["keys"] else n_of(g["rows"], "row")
                 out.append(f'<tr><td>{e(keys)}</td><td>{e("; ".join(g["matched"]))}</td>'
                            f'<td>{e(g["confidence"])}</td></tr>')
             out.append("</tbody></table></div>")
         if r["group_count"] > len(r["groups"]):
             out.append(f'<p class="small muted">and {n_of(r["group_count"] - len(r["groups"]), "more group")}</p>')
-        if r["sql"]:
-            out.append(f'<div class="sql"><button type="button" class="copy" data-target="dup-sql-{i}">Copy</button>'
-                       f'<pre id="dup-sql-{i}">{e(r["sql"])}</pre></div>')
-        out.append("</div>")
+        out.append(_sql_box(f"dup-sql-{i}", r["sql"]) + "</div>")
+    out.append("</section>")
+    return "\n".join(out)
+
+
+VALUE_KIND_LABELS = {"repeated_key": "a key that rows share", "row_count": "the table was cut off", "copied_rows": "copies of rows",
+                     "empty_rows": "nearly empty rows", "repeated_value": "a number that rows share", "missing": "left empty in a few rows",
+                     "stops": "not filled any more", "gap": "a hole in time", "wrong_type": "another type", "spreadsheet": "changed by a spreadsheet",
+                     "encoding": "broken letters", "characters": "marks that cannot be seen", "not_valid": "not valid", "placeholder": "a stand-in",
+                     "range": "out of range", "far_value": "far from the others", "other_column": "belongs somewhere else",
+                     "format": "written in another way", "spelling": "one thing in two spellings", "cut_off": "cut off"}
+
+
+def _value_card(r: dict, i: int) -> str:
+    return "".join([
+        f'<p class="total-sum"><strong>{e(r["summary"])}</strong></p>' if r["confidence"] == "high" else "",
+        f'<p class="small">Should be: {e(r["rule"])}</p>',
+        '<ul class="facts muted">' + "".join(f"<li>{e(x)}</li>" for x in r["evidence"]) + "</ul>",
+        '<h4 class="sub">Examples</h4>' + _examples_table(r["examples"]) if r["examples"] else "",
+        _sql_box(f"value-sql-{i}", r["sql"])])
+
+
+def _values(d: dict) -> str:
+    """The certain ones as cards, the others closed below them."""
+    found, all_of_them = d.get("value_checks") or [], bool(d["settings"].get("auto_values")) and "values" not in not_run(d)
+    if not found and not all_of_them:
+        return ""
+    out = ['<section id="values"><h2>Values and rows that look wrong' + _doc("values") + "</h2>",
+           '<p class="lead">What usually goes wrong with data, looked for in every column: stand-ins for "not known" (9999, 1900-01-01, n/a), '
+           'broken letters, one word in two spellings, numbers and dates far from all others, texts that were cut off, codes and dates that a '
+           'spreadsheet changed, copies of rows, a key that rows share. Advice, not an error: list one that is fine as it is under '
+           '<code>values: ignore:</code> in the links file. <code>--fail-on values</code> and <code>--fail-on keys</code> fail a run.</p>'
+           if all_of_them else '<p class="lead">Only the keys were looked at: every link to a table depends on them.</p>']
+    if not found:
+        out.append('<p class="empty">Nothing found.</p>')
+    for i, r in enumerate(found):
+        if r["confidence"] == "high":
+            out.append(f'<div class="card total warn" id="value-{i}"><div class="total-head"><code>{e(r["id"])}</code>'
+                       f'<span class="muted">{VALUE_KIND_LABELS[r["kind"]]}</span></div>{_value_card(r, i)}</div>')
+    maybe = [(i, r) for i, r in enumerate(found) if r["confidence"] != "high"]
+    if maybe:
+        out.append(f'<h3>Perhaps wrong <span class="count">{len(maybe)}</span></h3><p class="lead">There may be a good reason for these, so they '
+                   f'are not under "What needs attention".</p>')
+        out += [f'<details class="card maybe" id="value-{i}"><summary><code>{e(r["id"])}</code> <span>{e(r["summary"])}</span></summary>'
+                f'{_value_card(r, i)}</details>' for i, r in maybe]
     out.append("</section>")
     return "\n".join(out)
 
@@ -694,10 +895,7 @@ def _own_checks(d: dict) -> str:
             out.append(f'<p class="small">Check: {e(r["rule"])}</p>')
         if r["examples"]:
             out.append('<h4 class="sub">Rows</h4>' + _examples_table(r["examples"]))
-        if r["sql"]:
-            out.append(f'<div class="sql"><button type="button" class="copy" data-target="check-sql-{i}">Copy</button>'
-                       f'<pre id="check-sql-{i}">{e(r["sql"])}</pre></div>')
-        out.append("</div>")
+        out.append(_sql_box(f"check-sql-{i}", r["sql"]) + "</div>")
     passed = [(i, r) for i, r in shown if r["status"] == "pass" and not r["exceptions"]]
     if passed:
         out.append('<h3>Passed</h3><div class="scroll"><table class="grid small"><thead><tr><th>Check</th><th>Table</th><th>Result</th></tr>'
@@ -750,18 +948,20 @@ def _personal(d: dict) -> str:
 
 def _totals(d: dict) -> str:
     out = ['<section id="totals"><h2>Totals checks' + _doc("totals") + '</h2>',
-           '<p class="lead">A parent number compared with the sum of its child rows, one parent row at a time. This is '
-           'information, not an error: real totals often differ because of tax, discounts, shipping, refunds, '
-           'cancelled or deleted rows, and rounding.</p>']
+           '<p class="lead">A number of a parent row compared with the sum of its child rows (or how many there are, or their average), '
+           'one parent row at a time. This is information, not an error: real totals often differ because of tax, discounts, '
+           'shipping, refunds, cancelled or deleted rows, and rounding.</p>']
     if not d["totals"]:
-        out.append('<p class="empty">No totals checks. Pairs are found by name (a parent <code>total</code> or '
-                   '<code>amount</code> and a child column with the same word); add your own with '
-                   '<code>--total parent.column=child.column</code>.</p>')
-    for i, r in enumerate(d["totals"]):
-        bad = bool(r["mismatches"])
+        out.append('<p class="empty">No totals checks. They are found by name (a parent <code>total</code>, <code>amount</code> or '
+                   '<code>order_count</code>) when the numbers of the child rows agree; add your own with '
+                   '<code>--total "orders.total = order_items.quantity x price"</code>.</p>')
+    cards, fine = _problems_first(d["totals"], "mismatches")
+    for i, r in cards:
+        bad, how = bool(r["mismatches"]), r.get("how") or "sum"
+        longer = len(r["parent"].get("columns") or [1]) > 1 or len(r["child"].get("columns") or [1]) > 1
         out.append(f'<div class="card total{" warn" if bad else ""}" id="total-{i}">')
-        out.append(f'<div class="total-head"><code>{e(r["id"])}</code>'
-                   f'<span class="muted">{"found by name" if r["origin"] == "auto" else "requested"}</span></div>')
+        found_by = "requested" if r["origin"] != "auto" else "found in the data" if longer or how != "sum" else "found by name"
+        out.append(f'<div class="total-head"><code>{e(r["id"])}</code><span class="muted">{found_by}</span></div>')
         out.append(f'<p class="total-sum"><strong>{e(r["summary"])}</strong></p>')
         facts = [f"along {e(r['link'])}",
                  f"tolerance: {_num(r['tolerance']['absolute'])}"
@@ -771,7 +971,8 @@ def _totals(d: dict) -> str:
         if r["filters"]["child"]:
             facts.append(f"{e(r['child']['table'])} rows only where <code>{e(r['filters']['child'])}</code>")
         if r["parents_without_children"]:
-            facts.append(f"{n_of(r['parents_without_children'], 'parent row')} {'has' if r['parents_without_children'] == 1 else 'have'} no child rows (child sum 0)")
+            facts.append(f"{n_of(r['parents_without_children'], 'parent row')} {'has' if r['parents_without_children'] == 1 else 'have'} no child rows"
+                         + (" (child sum 0)" if how == "sum" else ""))
         if r["parent_nulls"]:
             facts.append(f"{n_of(r['parent_nulls'], 'parent row')} skipped: no value")
         out.append('<ul class="facts muted">' + "".join(f"<li>{x}</li>" for x in facts) + "</ul>")
@@ -784,22 +985,24 @@ def _totals(d: dict) -> str:
                 items.append(f"<li>{item}</li>")
             out.append('<h4 class="sub">What the gaps look like</h4><ul class="explain">' + "".join(items) + "</ul>")
         elif bad:
-            out.append('<h4 class="sub">What the gaps look like</h4><p class="small muted">No common pattern (a status '
-                       'value, a fixed ratio or fee, zero totals, rounding) explains these gaps.</p>')
+            out.append('<h4 class="sub">What the gaps look like</h4><p class="small muted">No common pattern (rows that are there twice, '
+                       'a status, a fixed ratio or fee, zero totals, rounding) explains these gaps.</p>')
         if r["worst"]:
             out.append('<h4 class="sub">The rows that differ most</h4>')
+            should = {"count": "Rows counted", "average": "Average"}.get(how) or ("Should be" if longer else "Sum of children")
             out.append('<div class="scroll"><table class="grid small"><thead><tr><th>Parent key</th><th class="num">Parent value</th>'
-                       '<th class="num">Sum of children</th><th class="num">Gap</th></tr></thead><tbody>')
+                       f'<th class="num">{should}</th><th class="num">Gap</th></tr></thead><tbody>')
             for w in r["worst"]:
                 out.append(f'<tr><td>{value_html(w["key"])}</td><td class="num">{_num(w["parent_value"])}</td>'
                            f'<td class="num">{_num(w["child_sum"])}</td><td class="num">{_num(w["gap"])}</td></tr>')
             out.append("</tbody></table></div>")
-        out.append("</div>")
+        out.append(_sql_box(f"total-sql-{i}", r.get("sql")) + "</div>")
+    out.append(_fine_ones(fine, "total", "Right in every row"))
     out.append("</section>")
     return "\n".join(out)
 
 
-def _column_row(c: dict, pk: str | None, fks: set[str], key_cols: set[str] | None = None, rows: int = 1) -> str:
+def _column_row(c: dict, pk: str | None, fks: set[str], key_cols: set[str] | None = None, rows: int = 1, odd: list | None = None) -> str:
     marks = []
     if c["name"] == pk or c["name"] in (key_cols or set()):
         marks.append('<span class="mark pk">PK</span>')
@@ -832,6 +1035,7 @@ def _column_row(c: dict, pk: str | None, fks: set[str], key_cols: set[str] | Non
     elif c["unique"]:
         top = '<span class="muted">all different</span>'
     notes = "".join(f'<div class="cwarn">{e(w)}</div>' for w in c["warnings"])
+    notes += "".join(f'<div><a href="#{a}">{e(said)}</a></div>' for a, said in odd or ())
     pd = c.get("personal_data")
     if pd:
         text = (LABELS["secret"] if pd["kind"] == "secret" else
@@ -859,6 +1063,11 @@ def _tables(d: dict) -> str:
         if l["status"] in ACCEPTED_STATUSES:
             for c in l["child"].get("columns") or [l["child"]["column"]]:
                 fks.setdefault(l["child"]["table"], set()).add(c)
+    odd: dict[tuple, list] = {}  # (table, column) -> what the value checks say about it, and where
+    for i, r in enumerate(d.get("value_checks") or []):
+        if len(r["columns"]) == 1:
+            what = r["id"].removeprefix(f"{r['table']}.{r['columns'][0]} ")
+            odd.setdefault((r["table"], r["columns"][0]), []).append((f"value-{i}", f"{what} ({n_of(r['exceptions'], 'row')})" if r["exceptions"] else what))
     many = len(d["tables"]) > 8
     out = ['<section id="tables"><h2>Tables</h2>',
            '<div class="filter"><input type="search" id="colfilter" placeholder="Filter tables and columns" '
@@ -867,11 +1076,12 @@ def _tables(d: dict) -> str:
         pk = t["primary_key"]["column"] if t["primary_key"] else None
         ck = t.get("composite_key")
         pair = next((w for w in t["warnings"] if w.startswith("Looks like a link table")), None)
+        origin = "declared" if key_origin(t) == "declared" else key_found(t)
         if pk:
-            key = f'key <code>{e(pk)}</code> <span class="muted">({ORIGIN[t["primary_key"]["origin"]]})</span>'
+            key = f'key <code>{e(pk)}</code> <span class="muted">({origin})</span>'
         elif ck:
             state = "" if ck["unique"] else ' <span class="bad-text">not unique</span>'
-            key = (f'key <code>({e(", ".join(ck["columns"]))})</code> <span class="muted">({ORIGIN[ck["origin"]]}, '
+            key = (f'key <code>({e(", ".join(ck["columns"]))})</code> <span class="muted">({origin}, '
                    f'{n_of(len(ck["columns"]), "column")})</span>{state}')
         elif pair and "(" in pair:
             cols = pair[pair.index("(") + 1:pair.index(")")]
@@ -883,7 +1093,9 @@ def _tables(d: dict) -> str:
         out.append(f'<details class="table" id="{anchors[t["name"]]}" data-name="{e(t["name"].lower())}"'
                    f'{"" if many else " open"}><summary><span class="tname">{e(t["name"])}</span>'
                    f'<span class="muted">{n_of(t["rows"], "row")}{_sample_label(t)} \u00b7 {n_of(t["column_count"], "column")} \u00b7 '
-                   f'{e(t["format"])}</span><span>{key}</span></summary>')
+                   f'{e(t["format"])}</span><span>{key}</span>{also(t["name"], "report")}</summary>')
+        for x in t.get("lines") or ():
+            out.append(f'<p class="{"muted small" if x["severity"] == "note" else "cwarn"}">{e(x["message"][0].upper() + x["message"][1:])}</p>')
         for w in t["warnings"]:
             out.append(f'<p class="{"muted small" if w == pair or w.startswith(NOT_SEARCHED) else "cwarn"}">{e(w)}</p>')
         others = [k for k in t["key_candidates"] if k["column"] != pk]
@@ -897,11 +1109,14 @@ def _tables(d: dict) -> str:
                    '<th class="num">Empty</th><th class="num">Different</th><th>Range</th><th>Top values</th>'
                    '<th>Spread</th><th>Notes</th></tr></thead><tbody>')
         key_cols = set((ck or {}).get("columns") or [])
-        out += [_column_row(c, pk, fks.get(t["name"], set()), key_cols, t["rows"]) for c in t["columns"]]
+        out += [_column_row(c, pk, fks.get(t["name"], set()), key_cols, t["rows"], odd.get((t["name"], c["name"]))) for c in t["columns"]]
         out.append("</tbody></table></div></details>")
-    if d["skipped"]:
+    left: dict[str, list[str]] = {}
+    for x in d["skipped"]:
+        left.setdefault(x["reason"], []).append(x["file"])
+    if left:
         out.append("<h3>Not read</h3><ul class=\"facts\">" + "".join(
-            f"<li><code>{e(s['file'])}</code>: {e(s['reason'])}</li>" for s in d["skipped"]) + "</ul>")
+            f"<li>{', '.join(f'<code>{e(f)}</code>' for f in files)}: {e(why)}</li>" for why, files in left.items()) + "</ul>")
     out.append("</section>")
     return "\n".join(out)
 
@@ -921,6 +1136,21 @@ function openTo(id){for(var n=document.getElementById(id);n;n=n.parentElement){i
 document.querySelectorAll('a[href^="#"]').forEach(function(a){a.addEventListener('click',function(){
 var id=(a.getAttribute('href')||'').slice(1);if(id&&document.getElementById(id))openTo(id)})});
 if(location.hash.length>1&&document.getElementById(location.hash.slice(1)))openTo(location.hash.slice(1));
+var word=document.getElementById('findtext'),tab=document.getElementById('findtable'),topic='',opened={};
+function find(){var q=word.value.trim().toLowerCase(),n=0,all=!topic&&!tab.value&&!q;
+document.querySelectorAll('#findings li').forEach(function(li){var rest=li.dataset.rest,away=all&&rest!==undefined&&!opened[rest];
+if(li.className==='fold'){li.hidden=!away;return}
+var ok=(!topic||li.dataset.topic===topic)&&(!tab.value||li.dataset.table===tab.value)&&(!q||li.textContent.toLowerCase().indexOf(q)>=0);
+li.style.display=ok?'':'none';li.classList.toggle('rest',away);if(ok)n++});document.getElementById('findnone').hidden=n>0;
+document.querySelectorAll('.find button.topic').forEach(function(b){b.classList.toggle('on',b.dataset.topic===topic)})}
+if(word){word.addEventListener('input',find);tab.addEventListener('change',find);find();
+document.querySelectorAll('#findings li.fold button').forEach(function(b){b.addEventListener('click',function(){
+opened[b.parentElement.dataset.rest]=true;find()})});
+document.querySelectorAll('.find button.topic,table.where button').forEach(function(b){b.addEventListener('click',function(){
+topic=b.dataset.topic;if(b.dataset.table!==undefined){tab.value=b.dataset.table;word.value='';
+word.parentElement.scrollIntoView({block:'start'})}find()})})}
+var more=document.getElementById('alltables');if(more){more.addEventListener('click',function(){
+document.getElementById('moretables').hidden=false;more.hidden=true})}
 var only=document.getElementById('erd-only');if(only){only.addEventListener('change',function(){
 document.getElementById('erd-all').hidden=only.checked;document.getElementById('erd-bad').hidden=!only.checked;
 applyZoom()})}
@@ -939,6 +1169,7 @@ def render(d: dict) -> str:
         ("dates", "Dates", "" if "dates" in skipped else _dates(d)),
         ("rules", "Rules", "" if "rules" in skipped else _rules(d)),
         ("duplicates", "Duplicates", "" if "duplicates" in skipped else _duplicates(d)),
+        ("values", "Values", _values(d)),
         ("personal", "Personal data", _personal(d)),
         ("tables", "Tables", _tables(d)),
     ) if x[2]]

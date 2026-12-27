@@ -13,18 +13,19 @@ What the tool does in one page: the [README](../README.md).
 - [Options](options.md): every command, option and exit code
 - [Python and notebooks](python.md): `profile()`, `explore()`, `write_docs()`, DataFrames, Jupyter, pytest
 - [Charts and statistics](explore.md): the `explore` command
-- [Documentation of a database](documentation.md): the `docs` command, as HTML pages or Markdown
+- [Documentation of a database](documentation.md): the `docs` command, as HTML pages or Markdown, and `all` for every page at once
 - [The links file](links-file.md): `relational-profiler.yml`, for what the data alone cannot tell
-- [Your own checks](checks.md): what must always be true of your data
+- [Your own checks](checks.md): what must always be true of your data, written by you or taken from the data
 - [CI](ci.md): GitHub Action, plain steps, pre-commit, baselines for data with known problems
-- [Comparing two runs](compare.md)
+- [What changed](compare.md): two versions of the data, row by row, or two reports
 
 **What it checks**
 
 - [Keys and links](links.md), and how to fix orphan rows
 - [Totals](totals.md)
 - [Dates out of order](dates.md)
-- [Rules in the data](rules.md), with overlapping periods and per-row limits
+- [Rules in the data](rules.md), inside a table and between tables
+- [Values and rows that look wrong](values.md)
 - [Possible duplicates](duplicates.md)
 - [Personal data](personal-data.md), and how to hide it before you share a report
 

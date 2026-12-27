@@ -92,7 +92,7 @@ def test_the_readme_uses_the_links_from_brand():
 def test_doc_slugs_in_one_place():
     assert set(FINDING_DOCS.values()) <= set(DOC_SLUGS)
     assert set(DOC_SLUGS) == {"orphans", "totals", "dates", "personal-data", "not-checked", "link-table", "rules",
-                              "duplicates", "checks", "explore", "docs"}
+                              "duplicates", "checks", "values", "keys", "explore", "docs"}
 
 
 def test_test_data_tip_only_for_empty_tables_or_a_tiny_dataset(folder):
@@ -130,5 +130,5 @@ def test_summary_tiles_count_every_check(folder):
     page = profile(shop(folder)).html()
     tiles = re.findall(r'<div class="tlabel">([^<]+)</div><div class="tvalue">([^<]*)</div>', page)
     names = [n for n, _ in tiles]
-    assert names == ["Tables", "Links", "Orphan rows", "Totals off", "Dates out of order", "Rule exceptions", "Duplicates"]
-    assert dict(tiles)["Rule exceptions"] == "4"
+    assert names == ["Tables", "Links", "Orphan rows", "Totals off", "Dates out of order", "Rule exceptions", "Duplicates", "Odd values"]
+    assert dict(tiles)["Rule exceptions"] == "4" and dict(tiles)["Odd values"] == "0"

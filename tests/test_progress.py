@@ -95,7 +95,7 @@ def test_command_line_shows_no_bar_in_a_pipe(folder, tmp_path, capsys):
 def test_every_step_of_a_run_is_known(folder):
     write_csv(folder, "a", ["a_id", "x"], [[i, i] for i in range(50)])
     p = profile(folder)
-    assert list(p.step_seconds) == ["read", "columns", "links", "orphans", "totals", "dates", "rules", "duplicates"]
+    assert list(p.step_seconds) == ["read", "columns", "links", "orphans", "totals", "dates", "rules", "duplicates", "values"]
     assert set(p.step_seconds) <= set(STEPS)
     assert "rules" not in profile(folder, quick=True).step_seconds
 

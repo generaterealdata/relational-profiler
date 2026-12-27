@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .util import is_personal, n_of, not_run, orphans_clean, percent, personal_notice, plain_status
+from .util import group_keys, is_personal, n_of, not_run, orphans_clean, percent, personal_notice, plain_status, problems_first
 from .health import NO_ROWS
 from .keys import ACCEPTED_STATUSES
 from .brand import BRAND, MARKDOWN_URL
@@ -14,6 +14,11 @@ def _cell(s: str) -> str:
 
 
 MAX_ROWS = 25
+
+
+def _more(items: list) -> list[str]:
+    """The last line of a list that is cut off."""
+    return [f"- ... {len(items) - MAX_ROWS:,} more"] * (len(items) > MAX_ROWS)
 
 
 def render(d: dict, diagram: bool = True) -> str:
@@ -52,7 +57,7 @@ def render(d: dict, diagram: bool = True) -> str:
             tip = f" Suggested index (never run by this tool): `{_cell(o['suggested_index'])}`" \
                 if o.get("suggested_index") else ""
             out.append(f"- `{_cell(l['id'])}`: not checked: {_cell(o['not_checked_reason'])}.{tip}")
-        out.append("")
+        out += _more(unchecked) + [""]
     v = d.get("declared_vs_found")
     if v and s["rows"]:
         out.append(f"Declared vs found in the data: {len(v['declared'])} declared "
@@ -105,42 +110,49 @@ def render(d: dict, diagram: bool = True) -> str:
         broken = [r for r in own if r["status"] != "pass"]
         for r in broken[:MAX_ROWS]:
             out.append(f"- {r['status'].replace('_', ' ')}: `{_cell(r['id'])}`: {_cell(r['summary'])}")
-        out += [""] * bool(broken)
+        out += _more(broken) + [""] * bool(broken)
 
     if d["totals"] and "totals" not in skipped:
         out += ["Totals checks (they fail a run only with `--fail-on totals`):", ""]
-        for r in d["totals"][:MAX_ROWS]:
+        shown, more = problems_first(d["totals"], "mismatches", MAX_ROWS)
+        for r in shown:
             mark = "differs" if r["mismatches"] else "ok"
             out.append(f"- {mark}: `{_cell(r['id'])}`: {_cell(r['summary'])}")
             for x in r.get("explanations") or []:
                 tip = f" Try `{_cell(x['suggestion'])}`." if x["suggestion"] else ""
                 out.append(f"  - {_cell(x['message'])}.{tip}")
-        out.append("")
+        out += [f"- ... {more} more"] * bool(more) + [""]
 
-    dates = d.get("date_checks") or []
+    dates = [r for r in d.get("date_checks") or [] if not r.get("likely_meaning_differs")]  # those are among the other findings
     if dates and "dates" not in skipped:
         out += ["Date order checks (they fail a run only with `--fail-on dates`):", ""]
-        for r in dates[:MAX_ROWS]:
+        shown, more = problems_first(dates, "violations", MAX_ROWS)
+        for r in shown:
             mark = "out of order" if r["violations"] else "ok"
             out.append(f"- {mark}: `{_cell(r['id'])}`: {_cell(r['summary'])}")
-        out.append("")
+        out += [f"- ... {more} more"] * bool(more) + [""]
 
     broken = [r for r in d.get("rules") or [] if r["exceptions"] and r["kind"] not in ("copied_column", "code_list")]
     if broken:
         out += ["Rules in the data with exceptions (only high confidence counts for `--fail-on rules`):", ""]
         for r in broken[:MAX_ROWS]:
             out.append(f"- {r['confidence']}: `{_cell(r['id'])}`: {_cell(r['summary'])}")
-        out.append("")
+        out += _more(broken) + [""]
 
     dups = [r for r in d.get("duplicates") or [] if r["confidence"] == "high"]
     if dups:
         out += ["Possible duplicates (the same person or company entered more than once):", ""]
         for r in dups[:MAX_ROWS]:
-            keys = "; ".join(", ".join(str(k) for k in g["keys"]) for g in r["groups"][:5] if g["keys"])
+            keys = "; ".join(group_keys(g) for g in r["groups"][:5] if g["keys"])
             out.append(f"- `{_cell(r['table'])}`: {_cell(r['summary'])}" + (f" (keys {_cell(keys)})" if keys else ""))
             for g in [g for g in r["groups"] if g.get("values")][:5]:
                 out.append("  - " + "; ".join(", ".join(_cell(v) for v in row.values() if v is not None) for row in g["values"]))
-        out.append("")
+        out += _more(dups) + [""]
+
+    odd = [f for f in d["findings"] if f["kind"] in ("repeated_key", "values", "lines")]
+    if odd:
+        out += ["Values and rows that look wrong (they fail a run only with `--fail-on values` or `--fail-on keys`):", ""]
+        out += [f"- {_cell(f['message'])}" for f in odd[:MAX_ROWS]] + _more(odd) + [""]
 
     personal = [(t["name"], c) for t in d["tables"] for c in t["columns"] if is_personal(c)]
     if personal:
@@ -149,15 +161,15 @@ def render(d: dict, diagram: bool = True) -> str:
             f = c["personal_data"]
             out.append(f"- `{_cell(table)}.{_cell(c['name'])}`: {f['label']} ({f['confidence']}"
                        + (", test data)" if f["test_data"] else ")"))
-        out.append("")
+        out += _more(personal) + [""]
 
-    other = [f for f in d["findings"] if f["kind"] not in ("orphans", "totals", "dates", "not_checked", "pii",
-                                                          "pii_possible", "rule", "duplicates", "check", "check_warning")]
+    other = [f for f in d["findings"] if f["kind"] not in ("orphans", "totals", "dates", "not_checked", "pii", "pii_possible", "rule",
+                                                          "duplicates", "check", "check_warning", "repeated_key", "values", "lines")]
     if other:
         out += ["Other findings:", ""]
         for f in other[:MAX_ROWS]:
             out.append(f"- {f['severity']}: {_cell(f['message'])}")
-        out.append("")
+        out += _more(other) + [""]
 
     if acc:
         out += ["<details><summary>All links</summary>", "",

@@ -53,7 +53,7 @@ def write_docs(path: str | os.PathLike, out_dir: str | os.PathLike = "database-d
         name = source_name(path)
     data = profile(path, include_values=include_values, mask_pii=mask_pii, tips=tips, name=name, config=config, schema=schema, sample=sample,
                    sample_method=sample_method, full=full, max_rows=max_rows, timeout=timeout, progress=progress,
-                   auto_duplicates=False).data
+                   auto_duplicates=False, auto_values=False).data
     texts.save({t["name"]: [c["name"] for c in t["columns"]] for t in data["tables"]})
     return Docs(data, texts, out, FORMATS[format])
 

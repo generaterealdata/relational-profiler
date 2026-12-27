@@ -38,7 +38,7 @@ class Kernel:
 
 
 def test_plain_text_forms(results):
-    assert repr(results["profile"]) == "<Profile of demo_data: 7 tables, 1,011 rows, 7 links; 5 problems, 5 to check>"
+    assert repr(results["profile"]) == "<Profile of demo_data: 7 tables, 1,011 rows, 7 links; 5 problems, 8 to check>"
     assert repr(results["explore"]) == "<Explore of demo_data: 7 tables, 35 columns, 1,011 rows, 7 links>"
     assert repr(results["docs"]).startswith("<Docs of demo_data: 7 tables, 35 columns, 7 links, in ")
 
@@ -54,7 +54,7 @@ def test_the_summary_changes_nothing_around_it(results, kind):
 
 def test_the_summary_says_what_matters(results):
     html = results["profile"]._repr_html_()
-    assert "Orphan rows" in html and "have no match in customers.customer_id" in html and "and 8 more" in html and "Use --mask-pii before you share it" in html
+    assert "Orphan rows" in html and "have no match in customers.customer_id" in html and "and 11 more" in html and "Use --mask-pii before you share it" in html
     assert "7 tables without a description" in results["docs"]._repr_html_()
 
 

@@ -98,7 +98,7 @@ def test_ignore_tables_and_columns(folder):
     shop(folder)
     p = profile(folder)
     assert "audit_log" in {t["name"] for t in p.data["tables"]}
-    assert by_id(p)["orders.updated_by -> employees.employee_id"]["status"] == "rejected"
+    assert by_id(p)["orders.updated_by -> employees.employee_id"]["status"] == "inferred"
     write_cfg(folder, "ignore:\n  tables: [audit_*]\n  columns: ['*.updated_by']\n")
     p = profile(folder)
     assert "audit_log" not in {t["name"] for t in p.data["tables"]}

@@ -38,6 +38,11 @@ LINES = [(o, n, 1) for o in range(1, 10_001) for n in (1, 2, 3)]  # key (order_n
 # 1,500 rows: read in full (under the sample size), so the orphan (99999, 1) is always among the rows read. ("The
 # first N rows" of a big table are not always the oldest: MySQL may return them in the order of an index.)
 LINE_EVENTS = [(1, 99_999, 1)] + [(i, (i * 37) % 10_000 + 1, i % 3 + 1) for i in range(2, 1_501)]
+# a balance for each branch, month after month: in the first rows, each branch is there once. Key (month_no, branch_no), and an index on branch_no
+BALANCES = [(m, b, b * 3 % 97 + m) for m in range(1, 13) for b in range(1, 2_501)]
+BRANCH_VISITS = [(i, i * 31 % 2_500 + 1) for i in range(1, 1_501)]
+NOTE_USES = [(i, "" if i % 50 == 0 else "N-99999" if i == 7 else f"N-{i * 11 % NOTES + 1:05d}") for i in range(1, 1_501)]
+MORE = {"lines": LINES, "line_events": LINE_EVENTS, "balances": BALANCES, "branch_visits": BRANCH_VISITS, "note_uses": NOTE_USES}
 
 
 # ---------------------------------------------------------------- fixtures
@@ -62,9 +67,12 @@ def make_pg():
         con.execute("CREATE TABLE notes (note_code text PRIMARY KEY, body text)")
         con.execute("CREATE TABLE lines (order_no integer, line_no integer, qty integer, PRIMARY KEY (order_no, line_no))")
         con.execute("CREATE TABLE line_events (event_id integer PRIMARY KEY, order_no integer, line_no integer)")
+        con.execute("CREATE TABLE balances (month_no integer, branch_no integer, amount integer, PRIMARY KEY (month_no, branch_no))")
+        con.execute("CREATE INDEX ON balances (branch_no)")
+        con.execute("CREATE TABLE branch_visits (visit_id integer PRIMARY KEY, branch_no integer)")
+        con.execute("CREATE TABLE note_uses (use_id integer PRIMARY KEY, note_code text)")
         with con.cursor() as cur:
-            for table, data in (("accounts", accounts), ("events", events), ("refs", refs), ("uses", uses),
-                                ("notes", notes), ("lines", LINES), ("line_events", LINE_EVENTS)):
+            for table, data in (("accounts", accounts), ("events", events), ("refs", refs), ("uses", uses), ("notes", notes), *MORE.items()):
                 with cur.copy(f"COPY {table} FROM STDIN") as cp:
                     for r in data:
                         cp.write_row(r)
@@ -102,15 +110,16 @@ def make_my(engine: str):
         cur.execute("CREATE TABLE notes (note_code VARCHAR(10) PRIMARY KEY, body VARCHAR(40))")
         cur.execute("CREATE TABLE `lines` (order_no INT, line_no INT, qty INT, PRIMARY KEY (order_no, line_no))")
         cur.execute("CREATE TABLE line_events (event_id INT PRIMARY KEY, order_no INT, line_no INT)")
-        for table, data, marks in (("accounts", accounts, "%s, %s"), ("events", events, "%s, %s, %s"),
-                                   ("refs", refs, "%s, %s"), ("uses", uses, "%s, %s"), ("notes", notes, "%s, %s"),
-                                   ("`lines`", LINES, "%s, %s, %s"), ("line_events", LINE_EVENTS, "%s, %s, %s")):
+        cur.execute("CREATE TABLE balances (month_no INT, branch_no INT, amount INT, PRIMARY KEY (month_no, branch_no), INDEX (branch_no))")
+        cur.execute("CREATE TABLE branch_visits (visit_id INT PRIMARY KEY, branch_no INT)")
+        cur.execute("CREATE TABLE note_uses (use_id INT PRIMARY KEY, note_code VARCHAR(10))")
+        for table, data in (("accounts", accounts), ("events", events), ("refs", refs), ("uses", uses), ("notes", notes), *MORE.items()):
             for i in range(0, len(data), 5000):
-                cur.executemany(f"INSERT INTO {table} VALUES ({marks})", data[i:i + 5000])
+                cur.executemany(f"INSERT INTO `{table}` VALUES ({', '.join(['%s'] * len(data[0]))})", data[i:i + 5000])
         cur.execute("SET FOREIGN_KEY_CHECKS = 0")
         cur.execute("ALTER TABLE line_events ADD FOREIGN KEY (order_no, line_no) REFERENCES `lines` (order_no, line_no)")
         cur.execute("SET FOREIGN_KEY_CHECKS = 1")
-        cur.execute("ANALYZE TABLE accounts, events, refs, uses, notes, `lines`, line_events")
+        cur.execute("ANALYZE TABLE accounts, events, refs, uses, notes, `lines`, line_events, balances, branch_visits, note_uses")
         cur.fetchall()
         cur.execute(f"CREATE USER '{user}'@'%%' IDENTIFIED BY %s", (PASSWORD,))
         cur.execute(f"GRANT SELECT ON {db}.* TO '{user}'@'%'")
@@ -222,7 +231,25 @@ def test_orphans_out_with_a_sampled_parent(big, tmp_path):
     files = {f.name: f.read_text("utf-8").splitlines() for f in out.iterdir()}
     lines = files["events.account_id__accounts.account_id.csv"]
     assert len(lines) == 1 + 3  # header + the three planted rows, not every event whose account was not sampled
-    assert p.data["summary"]["orphan_rows"] == 3 + 1  # and the (99999, 1) of line_events
+    assert p.data["summary"]["orphan_rows"] == 3 + 1 + 1  # and the (99999, 1) of line_events, and the N-99999 of note_uses
+
+
+def test_a_column_that_is_a_key_only_in_the_sample(big):
+    """The first 2,000 balances are of one month. A visit belongs to a branch, but not to a balance."""
+    d = profile(big, sample=SAMPLE).data
+    t = {x["name"]: x for x in d["tables"]}
+    branch = next(c for c in t["balances"]["columns"] if c["name"] == "branch_no")
+    assert t["balances"]["sample"]["rows_read"] == branch["distinct"] == SAMPLE and t["branch_visits"]["sample"] is None
+    assert t["balances"]["primary_key"] is None and t["balances"]["composite_key"]["columns"] == ["month_no", "branch_no"]
+    assert not [l["id"] for l in d["links"] if l["parent"]["table"] == "balances"]
+
+
+def test_blank_keys_below_a_sampled_parent(big):
+    """'' says that there is no note, here as in a table that is read in full."""
+    d = profile(big, sample=SAMPLE).data
+    assert next(x for x in d["tables"] if x["name"] == "notes")["sample"]["rows_read"] == SAMPLE
+    l = {x["id"]: x for x in d["links"]}["note_uses.note_code -> notes.note_code"]
+    assert (l["health"]["orphans"]["checked_on_server"], l["health"]["orphans"]["rows"], l["health"]["child_nulls"]) == (True, 1, 30)
 
 
 # ---------------------------------------------------------------- random sampling

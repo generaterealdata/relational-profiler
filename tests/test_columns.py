@@ -67,3 +67,15 @@ def test_column_names_that_are_also_names_inside_our_queries(folder):
     d = profile(folder).data
     assert {t["name"]: len(t["columns"]) for t in d["tables"]} == {"a": len(names) + 1, "w": len(names) + 2}
     assert next(c for c in d["tables"][0]["columns"] if c["name"] == "b")["histogram"]
+
+
+def test_a_large_table_is_described_like_a_small_one(folder, monkeypatch):
+    """Its columns are counted one after the other, and a second time only when a value has capitals or spaces."""
+    towns = ["Oslo", "oslo ", "Bergen", "bergen", "Voss", None]
+    write_csv(folder, "visits", ["visit_id", "code", "town", "day", "amount", "nothing"], [
+        [str(i), f"k-{i % 9}", towns[i % 6], f"2025-01-{i % 28 + 1:02d}", f"{i / 4}", None] for i in range(1, 61)])
+    tables = profile(folder).data["tables"]
+    [town] = [c for c in tables[0]["columns"] if c["name"] == "town"]
+    assert (town["distinct"], town["distinct_after_trim_and_case"], town["nulls"]) == (5, 3, 10)
+    monkeypatch.setattr("relational_profiler.columns.LARGE", 1)
+    assert profile(folder).data["tables"] == tables

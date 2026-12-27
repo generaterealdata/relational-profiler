@@ -10,6 +10,7 @@ writes. A run that tried to write anything on the server would fail.
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import json
 import os
@@ -17,6 +18,7 @@ import re
 import secrets
 import socket
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -27,9 +29,18 @@ from relational_profiler import explore, profile, write_docs
 from relational_profiler.cli import main
 from relational_profiler.dbsource import DbOptions, open_server, parse_url, redact
 from relational_profiler.loader import InputError
+from relational_profiler.sqltext import RESERVED, RESERVED_MORE
 
+from conftest import listed, saved, table_statements
+from test_compare_data import check_moved, moved_tables
+from test_odd_sources import (check_named, check_text_numbers, gap_checks, gap_table, known_words, named_checks, named_table, refused, text_number_checks,
+                              text_numbers)
+from test_odd_values import check_open_prices, column, open_checks, open_price_tables
+from test_parts import PART_READ, archive_shop
 from test_result import schema
-from test_sql_rows import check_counts, mixed_date_tables
+from test_rows_out import few_rows, with_files
+from test_sql_rows import COUNTED, check_counts, mixed_date_tables
+from test_text_numbers import bad_number_tables, check_bad_number
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {"postgresql": "RP_TEST_POSTGRES_URL", "mysql": "RP_TEST_MYSQL_URL", "mariadb": "RP_TEST_MARIADB_URL",
@@ -189,6 +200,60 @@ def my(request):
         cur.execute(f"DROP DATABASE IF EXISTS {info['archive']}")
         cur.execute(f"DROP USER IF EXISTS '{info['user']}'@'%'")
     con.close()
+
+
+PG_TYPES = {int: "INTEGER", float: "NUMERIC(14, 4)", str: "VARCHAR(200)", dt.date: "DATE"}
+MY_TYPES = {int: "INT", float: "DECIMAL(14, 4)", str: "VARCHAR(200)", dt.date: "DATE"}
+
+
+@contextmanager
+def pg_schema(pg, name: str, statements=()):
+    """A new schema with these tables, which the reader may read; gives the function that runs SQL as their owner. Days come back as texts: psycopg has
+    none for infinity and 44 BC."""
+    import psycopg
+    from psycopg.types.string import TextLoader
+
+    with psycopg.connect(pg["admin"], autocommit=True) as con:
+        user = parse_url(pg["url"]).user
+        for t in ("date", "timestamp", "timestamptz"):
+            con.adapters.register_loader(t, TextLoader)
+
+        def run(sql):
+            cur = con.execute(sql)
+            return cur.fetchall() if cur.description else []
+
+        run(f"CREATE SCHEMA {name}")
+        try:
+            for s in (f"SET search_path TO {name}", "SET TIME ZONE 'UTC'", f"GRANT USAGE ON SCHEMA {name} TO {user}",
+                      f"ALTER DEFAULT PRIVILEGES IN SCHEMA {name} GRANT SELECT ON TABLES TO {user}", *statements):
+                run(s)
+            yield run
+        finally:
+            run(f"DROP SCHEMA {name} CASCADE")
+
+
+@contextmanager
+def my_database(my, name: str, statements=()):
+    """The same in a database of its own: its name, and the function that runs SQL. The rows are one transaction: a commit for each statement takes
+    minutes on a slow disk."""
+    import pymysql
+
+    u, db = parse_url(admin_url(my["engine"])), my["db"].replace("rp_test", f"rp_{name}")
+    con = pymysql.connect(host=u.host, port=u.port, user=u.user, password=u.password or "", autocommit=True, charset="utf8mb4")
+
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+
+    try:
+        for s in (f"CREATE DATABASE {db} CHARACTER SET utf8mb4", f"USE {db}", f"GRANT SELECT ON {db}.* TO '{my['user']}'@'%'",
+                  *(s for s in statements if s.startswith("CREATE")), "START TRANSACTION", *(s for s in statements if not s.startswith("CREATE")), "COMMIT"):
+            run(s)
+        yield db, run
+    finally:
+        run(f"DROP DATABASE IF EXISTS {db}")
+        con.close()
 
 
 # ---------------------------------------------------------------- what every engine must do
@@ -454,92 +519,222 @@ def check_calendars(p, run, sampled=False) -> None:
 
 
 def test_postgres_text_dates(pg):
-    import psycopg
-
-    with psycopg.connect(pg["admin"], autocommit=True) as con:
-        user = parse_url(pg["url"]).user
-        con.execute("CREATE SCHEMA textual")
-        try:
-            con.execute("SET TIME ZONE 'America/New_York'")
-            for s in text_date_tables(prefix="textual.", zone="TIMESTAMPTZ"):
-                con.execute(s)
-            con.execute(f"GRANT USAGE ON SCHEMA textual TO {user}")
-            con.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA textual TO {user}")
-            check_text_dates(pg["url"], lambda sql: con.execute(sql).fetchall(), "textual")
-        finally:
-            con.execute("DROP SCHEMA textual CASCADE")
+    with pg_schema(pg, "textual", text_date_tables(zone="TIMESTAMPTZ")) as run:
+        run("SET TIME ZONE 'America/New_York'")
+        check_text_dates(pg["url"], run, "textual")
 
 
 def test_mysql_text_dates(my):
-    import pymysql
-
-    u = parse_url(admin_url(my["engine"]))
-    db = my["db"].replace("rp_test", "rp_text")
-    con = pymysql.connect(host=u.host, port=u.port, user=u.user, password=u.password or "", autocommit=True)
-
-    def run(sql):
-        with con.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
-
-    try:
-        run(f"CREATE DATABASE {db}")
-        statements = text_date_tables(prefix=f"{db}.")
-        for s in statements:
-            if s.startswith("CREATE"):
-                run(s)
-        con.begin()  # one transaction: a commit for each row takes minutes on a slow disk
-        for s in statements:
-            if s.startswith("INSERT"):
-                run(s)
-        con.commit()
-        run(f"GRANT SELECT ON {db}.* TO '{my['user']}'@'%'")
+    with my_database(my, "text", text_date_tables()) as (db, run):
         check_text_dates(my["url"], run, db)
-    finally:
-        run(f"DROP DATABASE IF EXISTS {db}")
-        con.close()
 
 
 @pytest.mark.parametrize("time", ["TIMESTAMP", "TIMESTAMPTZ"])
-def test_postgres_sql_lists_the_counted_rows(pg, date_config, time):
+def test_postgres_sql_lists_the_counted_rows(pg, tmp_path, date_config, time):
+    with pg_schema(pg, "counted", mixed_date_tables(time)) as run:
+        run("SET TIME ZONE 'America/New_York'")
+        check_counts(with_files(tmp_path / "rows", pg["url"], schema="counted", config=date_config), run)
+
+
+@pytest.mark.parametrize("what", list(COUNTED))
+def test_postgres_sql_of_every_check_lists_the_counted_rows(pg, tmp_path, monkeypatch, what):
+    tables, keys, check = COUNTED[what]
+    with pg_schema(pg, "counted", table_statements(tables(), PG_TYPES, keys=keys)) as run:
+        check(with_files(tmp_path, pg["url"], schema="counted"), run)
+        if what == "values":
+            few_rows(tmp_path / "few", pg["url"], monkeypatch, schema="counted")
+        if what == "parts":  # the orders are looked up on the server
+            check(profile(pg["url"], schema="counted", sample=PART_READ), run)
+
+
+def test_postgres_data_moved_from_files(pg, tmp_path):
+    with pg_schema(pg, "moved", table_statements(moved_tables(), PG_TYPES)) as run:
+        check_moved(tmp_path, pg["url"], run, schema="moved")
+
+
+def test_mysql_data_moved_from_files(my, tmp_path):
+    with my_database(my, "moved", table_statements(moved_tables(), MY_TYPES)) as (db, run):
+        check_moved(tmp_path, my["url"], run, schema=db)
+
+
+@pytest.mark.parametrize("what", list(COUNTED))
+def test_mysql_sql_of_every_check_lists_the_counted_rows(my, tmp_path, monkeypatch, what):
+    tables, keys, check = COUNTED[what]
+    with my_database(my, "count", table_statements(tables(), MY_TYPES, keys=keys)) as (db, run):
+        check(with_files(tmp_path, my["url"], schema=db), run)
+        if what == "values":
+            few_rows(tmp_path / "few", my["url"], monkeypatch, schema=db)
+        if what == "parts":
+            check(profile(my["url"], schema=db, sample=PART_READ), run)
+
+
+def test_mysql_sql_lists_the_counted_rows(my, tmp_path, date_config):
+    with my_database(my, "count", mixed_date_tables("DATETIME(6)")) as (db, run):
+        check_counts(with_files(tmp_path / "rows", my["url"], schema=db, config=date_config), run)
+
+
+# ---------------------------------------------------------------- names, words and values that need care
+
+NAMED_TYPES = {"K": "INTEGER", "N": "DECIMAL(10, 2)", "D": "DATE", "T": "TIMESTAMP", "S": "VARCHAR(20)", "B": "BOOLEAN"}
+
+
+def test_postgres_words_that_need_quotes(pg):
+    with pg_schema(pg, "words") as run:
+        assert {"user", "table"} <= refused(run, known_words() | {w for w, in run("SELECT word FROM pg_get_keywords()")}) <= RESERVED
+
+
+def test_mysql_words_that_need_quotes(my):
+    with my_database(my, "words") as (_, run):
+        said = {w.lower() for w, *_ in run("SELECT * FROM information_schema.KEYWORDS")}
+        words = known_words() | {w for w in said if re.fullmatch("[a-z_][a-z0-9_]*", w)}
+        assert {"condition", "interval"} <= refused(run, words, lambda w: f"`{w}`") <= RESERVED_MORE
+
+
+@pytest.mark.parametrize("time, style", [("TIMESTAMP", "'{}'"), ("TIMESTAMPTZ", "'{}+00'")])
+def test_postgres_conditions_of_the_user(pg, tmp_path, time, style):
+    with pg_schema(pg, "named", named_table({**NAMED_TYPES, "T": time}, time=style)) as run:
+        run("SET TIME ZONE 'America/New_York'")
+        check_named(profile(pg["url"], schema="named", config=named_checks(tmp_path)), run)
+
+
+def test_mysql_conditions_of_the_user(my, tmp_path):
+    with my_database(my, "named", named_table({**NAMED_TYPES, "T": "DATETIME"}, lambda x: f"`{x}`")) as (db, run):
+        check_named(profile(my["url"], schema=db, config=named_checks(tmp_path)), run)
+
+
+def test_postgres_a_number_that_is_none(pg):
+    with pg_schema(pg, "bad", table_statements(bad_number_tables(), PG_TYPES)) as run:
+        check_bad_number(profile(pg["url"], schema="bad", config=False), run)
+
+
+def test_mysql_a_number_that_is_none(my):
+    with my_database(my, "bad", table_statements(bad_number_tables(), MY_TYPES)) as (db, run):
+        check_bad_number(profile(my["url"], schema=db, config=False), run)
+
+
+def test_postgres_numbers_that_are_kept_as_text(pg, tmp_path):
+    """It compares no whole number with a text: "operator does not exist"."""
+    with pg_schema(pg, "texts", table_statements(text_numbers(), PG_TYPES)) as run:
+        check_text_numbers(with_files(tmp_path / "rows", pg["url"], schema="texts", config=text_number_checks(tmp_path)), run)
+        check_text_numbers(profile(pg["url"], schema="texts", config=text_number_checks(tmp_path), full=True), run)
+
+
+def test_mysql_numbers_that_are_kept_as_text(my, tmp_path):
+    with my_database(my, "texts", table_statements(text_numbers(), MY_TYPES)) as (db, run):
+        check_text_numbers(with_files(tmp_path / "rows", my["url"], schema=db, config=text_number_checks(tmp_path)), run)
+
+
+@pytest.mark.parametrize("time", ["TIMESTAMP", "TIMESTAMPTZ"])
+def test_postgres_days_without_an_end(pg, tmp_path, time):
+    with pg_schema(pg, "prices", open_price_tables(timestamp=time)) as run:
+        run("SET TIME ZONE 'America/New_York'")
+        check_open_prices(profile(pg["url"], schema="prices", config=open_checks(tmp_path)), run)
+
+
+@pytest.mark.parametrize("time", ["TIMESTAMP", "TIMESTAMPTZ"])
+def test_postgres_days_that_no_calendar_has(pg, tmp_path, time):
+    """44 BC and the year 12024 are real days for PostgreSQL, so the conditions of the user use them as they are."""
+    with pg_schema(pg, "gaps", gap_table(time, ["0044-03-15 BC", "12024-01-01"], ["0044-03-15 10:00:00 BC"])) as run:
+        run("SET TIME ZONE 'America/New_York'")
+        p = profile(pg["url"], schema="gaps", config=gap_checks(tmp_path))
+        assert column(p, "orders", "shipped")["warnings"] == ["16 values are before the year 1; read as empty", "17 values are after the year 9999; read as empty"]
+        assert column(p, "orders", "seen")["warnings"] == ["27 values are before the year 1; read as empty"]
+        listed(p, run)
+        assert [c["exceptions"] for c in p.data["checks"]][:2] == [21, 209]
+
+
+def test_mysql_days_that_no_calendar_has(my, tmp_path):
+    """0000-00-00 is MySQL's way to say that there is no date, and 2024-02-00 says no more."""
+    statements = gap_table("DATETIME", ["0000-00-00", "2024-02-00"], ["0000-00-00 00:00:00"])
+    with my_database(my, "gaps", [statements[0], "SET SESSION sql_mode = ''", *statements[1:], "SET SESSION sql_mode = DEFAULT"]) as (db, run):
+        p = profile(my["url"], schema=db, config=gap_checks(tmp_path))
+        assert column(p, "orders", "shipped")["nulls"] == 54 and "33 values are no date (2024-02-00, 0000-00-00); read as empty" in column(p, "orders", "shipped")["warnings"]
+        listed(p, run)
+        assert [c["exceptions"] for c in p.data["checks"]][:2] == [54, 193]
+        with pytest.raises(InputError, match="shipped has empty values as well as 0000-00-00, and both are read as empty. never_empty: .*orders.shipped finds both"):
+            profile(my["url"], schema=db, config=gap_checks(tmp_path, "shipped = '0000-00-00'"))
+
+
+def test_mysql_conditions_that_ask_for_no_date(my, tmp_path):
+    """A column in which 0000-00-00 alone says that there is no date."""
+    rows = ", ".join(f"({i}, '{'0000-00-00' if i % 9 == 0 else f'2024-01-{i % 28 + 1:02d}'}')" for i in range(1, 201))
+    with my_database(my, "sent", ["CREATE TABLE parcels (parcel_id INTEGER PRIMARY KEY, sent DATE NOT NULL)", "SET SESSION sql_mode = ''",
+                                  f"INSERT INTO parcels VALUES {rows}"]) as (db, run):  # the reader needs this mode, too, to compare with 0000-00-00
+        p = profile(my["url"], schema=db, config=saved(tmp_path, "checks:\n" + "".join(f"  - condition: parcels\n    sql: {json.dumps(x)}\n" for x in (
+            "sent <> '0000-00-00'", "sent = '0000-00-00' OR sent >= '2024-01-15'", "sent > '2024-01-02'"))))
+        listed(p, run)
+        early = [sum(1 for i in range(1, 201) if i % 9 and i % 28 + 1 < n) for n in (15, 3)]
+        assert [c["exceptions"] for c in p.data["checks"]] == [22, *early]
+
+
+def described(p, table: str) -> dict:
+    return {c["name"]: (c["type"], c["nulls"], c["min"], c["max"]) for t in p.data["tables"] if t["name"] == table for c in t["columns"]}
+
+
+def test_postgres_types_that_need_care(pg, tmp_path):
+    """Days without an end and before the year 1, 24:00, NaN, ranges, lists, an enum and the spaces that char(5) adds, for a reader whose days are written 31.12.2024."""
+    user = parse_url(pg["url"]).user
+    with pg_schema(pg, "odd", ["CREATE TYPE mood AS ENUM ('sad', 'ok')", """CREATE TABLE things (thing_id integer PRIMARY KEY, day date, seen timestamptz, hour time, price numeric, part float8,
+            valid daterange, list int[], feels mood, code char(5), took interval, letter "char", flags bit(4))""",
+            """INSERT INTO things SELECT i, CASE i WHEN 1 THEN 'infinity' WHEN 2 THEN '0044-03-15 BC' ELSE date '2024-01-01' + i END,
+               CASE i WHEN 1 THEN '-infinity' ELSE timestamptz '2024-01-01 10:00+00' + i * interval '1 hour' END,
+               CASE i WHEN 1 THEN time '24:00' ELSE time '10:00' + i * interval '1 minute' END, CASE i WHEN 1 THEN 'NaN' ELSE i / 8.0 END, CASE i WHEN 1 THEN 'Infinity' ELSE i / 8.0 END,
+               daterange(date '2024-01-01' + i, NULL), ARRAY[i, NULL], (ARRAY['sad', 'ok'])[1 + i % 2]::mood, 'ab', i * interval '1 minute', 'x', (i % 16)::bit(4)
+               FROM generate_series(1, 200) AS t(i)"""]) as run:
+        run(f"ALTER ROLE {user} SET datestyle = 'German'")
+        try:
+            p = profile(pg["url"], schema="odd")
+            explore(pg["url"], schema="odd").write_html(tmp_path / "x.html")
+        finally:
+            run(f"ALTER ROLE {user} RESET datestyle")
+    assert described(p, "things") == {
+        "thing_id": ("text", 0, "1", "200"), "day": ("date", 1, "2024-01-04", "9999-12-31"), "seen": ("timestamp", 0, "0001-01-01T00:00:00", "2024-01-09T18:00:00"),
+        "hour": ("text", 0, "10:02:00", "24:00:00"), "price": ("decimal", 1, 0.25, 25.0), "part": ("decimal", 1, 0.25, 25.0),
+        "valid": ("text", 0, "[2024-01-02,)", "[2024-07-19,)"), "list": ("text", 0, "[1, null]", "[99, null]"), "feels": ("text", 0, "ok", "sad"),
+        "code": ("text", 0, "ab", "ab"), "took": ("text", 0, "00:01:00", "03:20:00"), "letter": ("text", 0, "x", "x"), "flags": ("other", 0, None, None)}
+
+
+def test_postgres_without_an_encoding(pg, tmp_path):
+    """A database that takes every byte as it is (SQL_ASCII): names and values in UTF-8, and values that are none."""
     import psycopg
 
+    name, user = pg["db"] + "_ascii", parse_url(pg["url"]).user
     with psycopg.connect(pg["admin"], autocommit=True) as con:
-        user = parse_url(pg["url"]).user
-        con.execute("CREATE SCHEMA counted")
+        con.execute(f"CREATE DATABASE {name} ENCODING 'SQL_ASCII' LOCALE 'C' TEMPLATE template0")
         try:
-            con.execute("SET TIME ZONE 'UTC'")
-            for s in mixed_date_tables(time, prefix="counted."):
-                con.execute(s)
-            con.execute(f"GRANT USAGE ON SCHEMA counted TO {user}")
-            con.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA counted TO {user}")
-            con.execute("SET TIME ZONE 'America/New_York'")
-            check_counts(profile(pg["url"], schema="counted", config=date_config), lambda sql: con.execute(sql).fetchall())
+            with psycopg.connect(**{**_pg_kw(pg["admin"]), "dbname": name}, autocommit=True, client_encoding="SQL_ASCII") as made:
+                for sql in ("CREATE TABLE people (person_id integer PRIMARY KEY, city varchar(20), \"größe\" integer)", "CREATE TABLE \"straße\" (house_id integer PRIMARY KEY, person_id integer, city text)",
+                            "INSERT INTO people SELECT i, 'Malmö', 150 + i % 50 FROM generate_series(1, 200) AS t(i)",
+                            "INSERT INTO \"straße\" SELECT i, CASE i WHEN 7 THEN 999 ELSE 1 + i % 200 END, 'Malm\udcf6' FROM generate_series(1, 300) AS t(i)", f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {user}"):
+                    made.execute(sql.encode("utf-8", "surrogateescape"))
+            url = pg["url"].rsplit("/", 1)[0] + "/" + name
+            p = profile(url, rows_out=tmp_path / "rows")
+            small = profile(url, sample=50)
         finally:
-            con.execute("DROP SCHEMA counted CASCADE")
+            con.execute(f"DROP DATABASE {name} WITH (FORCE)")
+    assert described(p, "people") == {"person_id": ("text", 0, "1", "200"), "city": ("text", 0, "Malmö", "Malmö"), "größe": ("integer", 0, 150, 199)}
+    assert described(p, "straße")["city"][2] == "Malm\ufffd" or described(p, "straße")["city"][2] == "Malmö"
+    for x in (p, small):
+        assert {link["id"]: link["health"]["orphans"]["rows"] for link in x.accepted_links} == {"straße.person_id -> people.person_id": 1}
 
 
-def test_mysql_sql_lists_the_counted_rows(my, date_config):
-    import pymysql
-
-    u = parse_url(admin_url(my["engine"]))
-    db = my["db"].replace("rp_test", "rp_count")
-    con = pymysql.connect(host=u.host, port=u.port, user=u.user, password=u.password or "", autocommit=True)
-
-    def run(sql):
-        with con.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
-
-    try:
-        run(f"CREATE DATABASE {db}")
-        for s in mixed_date_tables("DATETIME(6)", prefix=f"{db}."):
-            run(s)
-        run(f"GRANT SELECT ON {db}.* TO '{my['user']}'@'%'")
-        check_counts(profile(my["url"], schema=db, config=date_config), run)
-    finally:
-        run(f"DROP DATABASE IF EXISTS {db}")
-        con.close()
+def test_mysql_types_that_need_care(my, tmp_path):
+    """Bits, times of more than a day, an enum with nothing in it, numbers over 2 ** 63, and a key of a shop and a day that is not known."""
+    rows = ", ".join(f"({i}, b'{i % 2}', {i % 32}, '{'838:59:59' if i == 1 else '-01:00:00' if i == 2 else f'10:{i % 60:02d}:00'}', {0 if i == 1 else 1990 + i % 30}, '{'' if i == 1 else 'a'}', 'x,y', {2 ** 64 - i}, "
+                     f"'ab', '{'9999-12-31 23:59:59.999999' if i % 3 == 0 else '2024-01-05 10:00:00.5'}')" for i in range(1, 121))
+    days = ", ".join(f"({shop}, '{day}', {shop * 7 + n})" for shop in range(1, 21) for n, day in enumerate(["0000-00-00", "2024-01-01", "2024-01-02", "2024-01-03"]))
+    with my_database(my, "odd", ["CREATE TABLE things (thing_id INT PRIMARY KEY, yes BIT(1), flags BIT(5), took TIME, made YEAR, size ENUM('a', 'b', ''), parts SET('x', 'y', 'z'), big BIGINT UNSIGNED, "
+                                 "code CHAR(5), until DATETIME(6))", "CREATE TABLE takings (shop INT, day DATE, amount INT, PRIMARY KEY (shop, day))",
+                                 "SET SESSION sql_mode = ''", f"INSERT INTO things VALUES {rows}", f"INSERT INTO takings VALUES {days}"]) as (db, _):
+        p = profile(my["url"], schema=db)
+        explore(my["url"], schema=db).write_html(tmp_path / "x.html")
+    assert described(p, "things") == {
+        "thing_id": ("text", 0, "1", "120"), "yes": ("boolean", 0, False, True), "flags": ("other", 0, None, None), "took": ("text", 0, "-01:00:00", "838:59:59"),
+        "made": ("integer", 0, 0, 2019), "size": ("text", 0, "", "a"), "parts": ("text", 0, "x,y", "x,y"), "big": ("text", 0, str(2 ** 64 - 120), str(2 ** 64 - 1)),
+        "code": ("text", 0, "ab", "ab"), "until": ("timestamp", 0, "2024-01-05T10:00:00.500000", "9999-12-31T23:59:59.999999")}
+    takings = next(t for t in p.data["tables"] if t["name"] == "takings")
+    assert takings["declared_primary_key"] == ["shop", "day"] and not takings["warnings"]
+    assert not [f["message"] for f in p.data["findings"] if f["severity"] == "problem"]
 
 
 def _pg_kw(url):
@@ -572,6 +767,157 @@ def test_big_tables_need_sample_or_full(pg, capsys, tmp_path, monkeypatch):
     assert code == 0
     err = capsys.readouterr().err
     assert "Reading order_items (about 120 rows, first 40 rows)" in err
+
+
+OLD_SAMPLE = 500
+
+
+def old_count_tables(number: str = "INTEGER", text: str = "VARCHAR(60)", day: str = "'{}'", options: str = "") -> tuple[list[str], list[str]]:
+    """What to run before the server counts its rows, and what after: 20 customers became 3,000. Two visits are of customers nobody knows."""
+    def rows(first, last):
+        return [f"INSERT INTO customers VALUES ({i}, 'Customer number {i} of the shop')" for i in range(first, last + 1)]
+
+    visits = [f"INSERT INTO visits VALUES ({i}, {9000 + i if i in (7, 8) else i * 7919 % 3000 + 1}, {day.format(dt.date(2025, 1, 1) + dt.timedelta(days=i))})"
+              for i in range(1, 301)]
+    return ([f"CREATE TABLE customers (customer_id {number} PRIMARY KEY, name {text}){options}",
+             f"CREATE TABLE visits (visit_id {number} PRIMARY KEY, customer_id {number}, visited DATE){options}", *rows(1, 20)], rows(21, 3000) + visits)
+
+
+def check_old_count(url: str, **how) -> None:
+    """The server says that there are 20 customers. That these are not all is seen when they are read: the report says so, and the customers
+    that were not read are looked up on the server."""
+    for method in ("first", "random"):
+        p = profile(url, sample=OLD_SAMPLE, sample_method=method, **how)
+        jsonschema.validate(p.data, schema())
+        t = {t["name"].lower(): t for t in p.data["tables"]}
+        s = t["customers"]["sample"]
+        assert t["customers"]["rows"] == s["rows_read"] == OLD_SAMPLE and s["method"] == method and (s["estimated_rows"] or 3000) > OLD_SAMPLE, s
+        assert t["visits"]["rows"] == 300 and t["visits"]["sample"] is None
+        [l] = p.accepted_links
+        o, used = l["health"]["orphans"], l["health"]["join_coverage"]
+        assert (o["rows"], o["checked_on_server"], used["parents_with_children"]) == (2, True, 298), l["id"]
+        assert used["share"] is None if s["estimated_rows"] is None else 0 < used["share"] < 1
+        assert "298 parent rows have children" in p.html() or s["estimated_rows"]
+
+
+def test_postgres_count_that_is_old(pg):
+    first, then = old_count_tables(options=" WITH (autovacuum_enabled = false)")
+    with pg_schema(pg, "old_count", [*first, "ANALYZE customers", "ANALYZE visits", "BEGIN", *then, "COMMIT"]) as run:
+        check_old_count(pg["url"], schema="old_count")
+        assert run("SELECT reltuples FROM pg_class WHERE oid = 'customers'::regclass") == [(20,)]
+
+
+def test_mysql_count_that_is_old(my):
+    first, then = old_count_tables(options=" STATS_PERSISTENT=1 STATS_AUTO_RECALC=0")
+    with my_database(my, "old", first) as (db, run):
+        for s in ("ANALYZE TABLE customers, visits", "START TRANSACTION", *then, "COMMIT"):
+            run(s)
+        check_old_count(my["url"], schema=db)
+
+
+def moment_tables(number: str = "INTEGER", options: str = "") -> list[str]:
+    return [f"CREATE TABLE customers (customer_id {number} PRIMARY KEY, name VARCHAR(40)){options}",
+            f"CREATE TABLE orders (order_id {number} PRIMARY KEY, customer_id {number}){options}",
+            *(f"INSERT INTO customers VALUES ({i}, 'Customer {i}')" for i in range(1, 41)),
+            *(f"INSERT INTO orders VALUES ({i}, {i % 40 + 1})" for i in range(1, 121))]
+
+
+def check_one_moment(url: str, run, monkeypatch, **how) -> None:
+    """After the customers are read, a new one arrives and orders something, and before the orders are read another one leaves."""
+    from relational_profiler import dbsource
+
+    real, read = dbsource._read_table, []
+
+    def reading(db, server, rel, name, *rest):
+        real(db, server, rel, name, *rest)
+        read.append(name.lower())
+        if read == ["customers"]:
+            for sql in ("INSERT INTO customers VALUES (900, 'New')", "INSERT INTO orders VALUES (901, 900)", "INSERT INTO orders VALUES (902, 900)",
+                        "DELETE FROM orders WHERE customer_id = 5", "DELETE FROM customers WHERE customer_id = 5"):
+                run(sql)
+
+    monkeypatch.setattr(dbsource, "_read_table", reading)
+    p = profile(url, **how)
+    assert read == ["customers", "orders"] and {t["name"].lower(): t["rows"] for t in p.data["tables"]} == {"customers": 40, "orders": 120}
+    [l] = p.accepted_links
+    assert l["health"]["orphans"]["rows"] == 0 and not [f for f in p.data["findings"] if f["severity"] == "problem"]
+
+
+def test_postgres_tables_are_read_as_of_one_moment(pg, monkeypatch):
+    with pg_schema(pg, "moment", moment_tables()) as run:
+        check_one_moment(pg["url"], run, monkeypatch, schema="moment")
+
+
+def test_mysql_tables_are_read_as_of_one_moment(my, monkeypatch):
+    with my_database(my, "moment", moment_tables()) as (db, run):
+        check_one_moment(my["url"], run, monkeypatch, schema=db)
+
+
+def check_lost_session(url: str, monkeypatch, tmp_path, lose=lambda db: db.remote.server.con.close(), **how) -> None:
+    """The session ends while the data is looked at, as a server or a firewall ends one that asks nothing for a while. (The tables are
+    those of test_parts.archive_shop.)"""
+    from relational_profiler import dbsource, session
+
+    real, lost = session.find_links, []
+
+    def looking(db, *a, **k):
+        lose(db)
+        lost.append(db)
+        return real(db, *a, **k)
+
+    monkeypatch.setattr(session, "find_links", looking)
+    for noticed in (True, False):
+        monkeypatch.setattr(dbsource, "PAUSE", 0 if noticed else 60)
+        plain = profile(url, **how)
+        out = tmp_path / f"rows{noticed}"
+        listed = profile(url, rows_out=out, **how)
+        assert [f["message"] for f in plain.data["findings"]] == [f["message"] for f in listed.data["findings"]]
+        assert sum(l["health"]["orphans"]["rows"] for l in listed.accepted_links) == 4
+        with open(out / "findings.csv", encoding="utf-8-sig", newline="") as f:
+            rows = [r for r in csv.DictReader(f) if r["kind"] == "orphans"]
+        assert [r["rows_in_file"] == r["rows"] for r in rows] == [noticed, True, True], rows  # the first question fails, then there is a new session
+        assert noticed or rows[0]["note"].startswith("could not be listed: "), rows
+        said = [(l["health"]["orphans"]["rows"], l["health"]["orphans"].get("not_checked_reason")) for l in profile(url, sample=PART_READ, **how).accepted_links]
+        assert sorted(said, key=str) == [(1, None), (1, None), (2, None)], said  # what is asked first is asked again
+    assert len(lost) == 6
+
+
+def test_postgres_session_that_the_server_ends(pg, monkeypatch, tmp_path):
+    with pg_schema(pg, "lost", table_statements(archive_shop(), PG_TYPES)) as run:
+        user = parse_url(pg["url"]).user
+        check_lost_session(pg["url"], monkeypatch, tmp_path,
+                           lambda db: run(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{user}'")[0], schema="lost")
+
+
+def test_mysql_session_that_the_server_ends(my, monkeypatch, tmp_path):
+    with my_database(my, "lost", table_statements(archive_shop(), MY_TYPES)) as (db, run):
+        def end(_db):
+            [(session,)] = run(f"SELECT id FROM information_schema.processlist WHERE user = '{my['user']}'")
+            run(f"KILL {session}")
+
+        check_lost_session(my["url"], monkeypatch, tmp_path, end, schema=db)
+
+
+def test_postgres_foreign_table_is_read_from_its_start(pg):
+    """The server cannot pick random pages of a table that is not its own. Here: the lines of its settings file."""
+    import psycopg
+
+    with psycopg.connect(pg["admin"], autocommit=True) as con:
+        user = parse_url(pg["url"]).user
+        con.execute("CREATE SCHEMA far")
+        con.execute("CREATE EXTENSION file_fdw SCHEMA far")
+        try:
+            con.execute("CREATE SERVER files FOREIGN DATA WRAPPER file_fdw")
+            con.execute("CREATE FOREIGN TABLE far.settings (line text) SERVER files OPTIONS (filename 'postgresql.conf', format 'text', delimiter E'\\x01')")
+            con.execute(f"GRANT USAGE ON SCHEMA far TO {user}")
+            con.execute(f"GRANT SELECT ON far.settings TO {user}")
+            [t] = profile(pg["url"], schema="far", sample=50, sample_method="random").data["tables"]
+            assert t["rows"] == 50 and t["sample"]["method"] == "first" and "cannot pick random pages" in t["sample"]["note"]
+            [t] = profile(pg["url"], schema="far", quick=True).data["tables"]
+            assert t["rows"] > 50 and t["sample"] is None
+        finally:
+            con.execute("DROP EXTENSION file_fdw CASCADE")
+            con.execute("DROP SCHEMA far CASCADE")
 
 
 # ---------------------------------------------------------------- the password is never shown
@@ -742,6 +1088,53 @@ def test_the_random_share_is_raised_until_enough_rows_come_back():
 
     clause, share = Fake()._paged_sample(Rel("s", "t", "table", 10_000, None), 100, "SAMPLE ({})")
     assert len(asked) == 3 and 1.5 < share < 100 and clause == f"SAMPLE ({share!r})"
+
+
+@pytest.mark.parametrize("says, has", [(None, 1_000_000), (0, 5_000), (10_000, 10_000), (2_000, 900_000), (50_000, 3_000), (1_200, 1_200), (1_010, 1_010),
+                                       (None, 900), (None, 10 ** 10), (4_000, 600)])
+def test_the_share_of_random_pages_fits_the_table(says, has):
+    """Also when the server's own count of the rows is missing, too low or too high."""
+    from relational_profiler.servers import Rel, Server
+
+    asked = []
+
+    class Fake(Server):
+        def one(self, sql):
+            asked.append(float(sql.split("SAMPLE (")[1][:-1]))
+            return (int(has * asked[-1] / 100),)
+
+    found = Fake()._paged_sample(Rel("s", "t", "table", says), 1_000, "SAMPLE ({})")
+    if has <= 1_000:
+        assert found is None  # so the first rows are read, and all of them come
+    else:
+        assert found[0] == f"SAMPLE ({found[1]!r})" and 1_000 <= has * found[1] / 100 <= 4_000
+    assert len(asked) <= 5
+
+
+@pytest.mark.parametrize("at_random", [False, True])
+@pytest.mark.parametrize("has", [0, 9, 10, 11, 400])
+@pytest.mark.parametrize("says", [None, 0, 3, 10, 11, 5_000])
+def test_the_count_of_the_server_does_not_say_that_all_rows_were_read(tmp_path, says, has, at_random):
+    from relational_profiler.dbsource import _fetch
+    from relational_profiler.servers import Rel, Server
+
+    class Fake(Server):
+        def stream(self, rel, limit):
+            rows = [(i, None) for i in range(has if limit is None else min(has, limit))]
+            return (rows[i:i + 4] for i in range(0, len(rows), 4))
+
+        def random_sample(self, rel, n, pk):
+            return self.stream(rel, n), "picked"
+
+    rel, path = Rel("s", "t", "table", says), tmp_path / "t.csv"
+    n, picked, note = _fetch(Fake(), rel, path, 10, at_random, None)
+    assert n == min(has, 10) == len(path.read_text("utf-8").splitlines())
+    if at_random and (says or 0) > 10:  # the pages were picked at random, so nobody knows whether these are all
+        assert (picked, note) == ("random", "picked")
+    else:
+        assert picked == (None if has <= 10 else "random" if at_random else "first")
+    assert rel.estimate is None if has > 10 >= (says or 0) else rel.estimate == says
+    assert _fetch(Fake(), rel, path, None, False, None) == (has, None, None)
 
 
 def test_only_select_statements_pass():

@@ -18,15 +18,19 @@ Confidence:
 
 Digits with dashes, dots or spaces are phone numbers only when the column is named like one, or when nearly every value
 is written the way only phone numbers are (`_written_as_phones`): order numbers, ISBNs, ZIP+4 and dates look the same
-otherwise. A column named after a person (doctor_name, `_names_a_person`) counts only when its values look like names.
+otherwise. A column named after a person (doctor_name, `_names_a_person`; patient, `_called_a_person`) counts only when its values
+look like names. A column with any other name counts when nearly all of its values look like full names and many of them have a first name
+in them that is known (firstnames.py): a buyer, a created_by, a Kunde.
 Emails that all use the reserved example domains (example.com, .test, .invalid, ...) are marked as test data.
 """
 
 from __future__ import annotations
 
 import re
+from itertools import groupby
 
-from .loader import Database, qi, ql
+from .firstnames import FIRST_NAMES
+from .loader import Database, qi, ql, some_rows, stack
 from .names import PHONE_NAMES, normalize, singular, split_key_suffix, without_number
 
 LABELS = {"email": "email address", "phone": "phone number", "person_name": "person's name",
@@ -40,7 +44,8 @@ NAME_WORDS = {
     "phone": {"phone", "telephone", "mobile", "cell", "fax", "tel", "phone_number", "mobile_number"} | PHONE_NAMES,
     "person_name": {"first_name", "last_name", "full_name", "surname", "given_name", "middle_name", "family_name",
                     "firstname", "lastname", "fullname", "contact_name", "customer_name", "employee_name",
-                    "user_name_full", "maiden_name"},
+                    "user_name_full", "maiden_name", "forename", "vorname", "nachname", "prenom", "apellido", "apellidos", "cognome", "sobrenome",
+                    "voornaam", "achternaam"},
     "address": {"address", "street", "address1", "address2", "address_line1", "address_line2", "street_address",
                 "billing_address", "shipping_address", "home_address", "addr"},
     "national_id": {"ssn", "social_security", "social_security_number", "national_id", "national_insurance",
@@ -52,6 +57,10 @@ NAME_WORDS = {
                       "born", "birth", "birth_dt", "date_birth", "geburtsdatum", "fecha_nacimiento", "date_naissance",
                       "data_nascimento"},
 }
+# phone_type, email_verified: the last word says that the column tells something about the thing, and does not hold it.
+ABOUT_IT = {"type", "kind", "status", "state", "flag", "verified", "confirmed", "valid", "validated", "count", "domain", "provider", "carrier", "model",
+            "brand", "consent", "preference", "preferred", "optin", "optout", "in", "out", "country", "format", "label", "category", "sent", "opened",
+            "bounced", "enabled", "disabled", "allowed", "score", "quality", "source", "length", "template", "campaign", "subject", "version"}
 # These name a phone number only when the values are written like one: a contact number can also count contacts.
 MAYBE_PHONE = {"contact", "contact_no", "contact_number", "contact_num", "contact_nr", "contactno", "contactnumber", "emergency_contact",
                "mob", "mob_no", "mobno", "ph", "ph_no", "phno", "phn", "sms", "sms_number", "hotline", "helpline"}
@@ -64,8 +73,27 @@ MORE_PEOPLE = {"doctor", "physician", "nurse", "instructor", "manager", "agent",
 # <word>_name with one word per value (Alice): enough only for words that never name a company or a program
 ONLY_PEOPLE = {"person", "patient", "student", "teacher", "doctor", "physician", "nurse", "employee", "passenger", "guest",
                "author", "applicant", "candidate", "visitor", "instructor", "participant"}
+# These words alone (patient, attending_doctor) are enough when nearly all of many different values are written like full names. Not the ones
+# that are often teams, countries, companies or programs: guest, visitor, participant, applicant, client, agent, driver.
+ALONE = {"person", "patient", "student", "teacher", "doctor", "physician", "nurse", "employee", "passenger", "author", "instructor", "manager",
+         "customer", "member", "contact", "salesperson", "cashier"}
+MANY_NAMES = 10
+SOME_KNOWN, MANY_KNOWN = 0.05, 0.25  # the share of values with a usual first name: where the column is called after people, and anywhere else
+VALUES_LOOKED_AT = 200_000  # for these first names, in one query
+ROWS_TESTED = 1_000_000  # rows of a table whose values are tested against the patterns: the rest of a hundred million says nothing new
+READ_TOGETHER = 1_000_000  # values of several tables that are read in one query
+PLACE_WORDS = ("san", "santa", "santo", "sant", "saint", "sainte", "st", "ste", "sao", "sankt", "sint", "fort", "port", "mount", "mt", "lake", "new")  # San Diego
+# What a column holds that is called so has a name as well, and it can be the one of a person (Hugo Boss, George Washington): such a column is never
+# taken for names of people because of its values.
+THINGS = {"city", "town", "place", "location", "country", "nation", "state", "region", "province", "district", "county", "village", "municipality", "island",
+          "street", "road", "address", "destination", "origin", "school", "university", "college", "hospital", "church", "building", "room", "venue", "stadium",
+          "station", "airport", "park", "team", "club", "party", "band", "company", "firm", "organisation", "organization", "institution", "employer", "business",
+          "supplier", "vendor", "brand", "manufacturer", "maker", "make", "model", "product", "item", "article", "service", "title", "album", "song", "track",
+          "movie", "film", "book", "game", "event", "award", "prize", "project", "program", "category", "group", "type", "status", "department", "position", "job",
+          "file", "ship", "vessel", "boat", "horse", "animal", "pet", "dog", "cat", "storm", "species", "character", "store", "shop", "restaurant", "hotel"}
 SINGLE_NAMES = {"first_name", "last_name", "surname", "given_name", "middle_name", "family_name", "firstname",
-                "lastname", "maiden_name"}  # one word per value
+                "lastname", "maiden_name", "forename", "vorname", "nachname", "prenom", "apellido", "apellidos", "cognome", "sobrenome", "voornaam",
+                "achternaam"}  # one word per value
 PATTERNS = {  # DuckDB regular expressions over trim(value)
     "email": r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}",
     "phone": r"\+?[0-9(][0-9 ().\-]{5,18}[0-9]",
@@ -89,6 +117,7 @@ PATTERNS = {  # DuckDB regular expressions over trim(value)
     "address": r"(?i)[0-9]+[a-z]? [a-z].*\b(street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|way|"
                r"court|ct|place|pl|square|sq|terrace|close|crescent)\b.*",
 }
+FOR_PEOPLE = {"person_name", "company", "single_name", "any_case", "mixed"}  # these count only for a column that is named after people or an address
 # the last words of the name: user_password, password_hash and client_secret, but not token_count, secret_santa or
 # password_changed_at
 SECRET_NAME = re.compile(
@@ -132,7 +161,7 @@ def _named_exactly(column: str, names: set) -> bool:
 
 
 def _person_table(table: str, words: set = PERSON_TABLES) -> bool:
-    t = re.sub(r"(?<=[a-z])(_?[0-9]+)+$", "", normalize(table))  # contacts_2025
+    t = re.sub(r"(?<=[^0-9_])(_?[0-9]+)+$", "", normalize(table))  # contacts_2025
     return any(singular(p) in words or p in words for p in [t, singular(t), t.split("_")[-1]])
 
 
@@ -143,13 +172,35 @@ def _names_a_person(column: str, words: set) -> bool:
     return bool(who) and (who in words or any(who.endswith("_" + w) for w in words))
 
 
+def _called_a_person(column: str) -> bool:
+    """patient, attending_doctor, sales_manager."""
+    n = without_number(column)
+    return n in ALONE or n.rsplit("_", 1)[-1] in ALONE
+
+
 def person_table(table: str) -> bool:
     """A table of people by its name: customers, app_users, doctors."""
     return _person_table(table, PERSON_TABLES | MORE_PEOPLE)
 
 
-def _people_by_value(t, column: str, s: dict) -> bool:
-    """The column is named after people (doctor_name; or name, in a table of doctors) and its values are such names."""
+def _full_names(c, s: dict, called_so: bool) -> bool:
+    """Nearly all of many different values are written like a first and a last name, and many have a first name that is known: Costa Rica and Blue
+    Ocean are written like names as well. called_so: the column is called after people, so a few will do, and none are needed where the names
+    are not in Latin letters."""
+    enough = SOME_KNOWN * s.get("latin", 0.0) if called_so else MANY_KNOWN
+    return c.distinct >= MANY_NAMES and s.get("person_name", 0.0) >= MATCH and s.get("company", 0.0) < 0.05 and s.get("known", 0.0) >= enough
+
+
+def _of_things(column: str) -> bool:
+    """city, birth_place, team_name; not team_leader."""
+    return singular(re.sub(r"_(name|title)s?$", "", without_number(column)).rsplit("_", 1)[-1]) in THINGS
+
+
+def _people_by_value(t, c, s: dict) -> bool:
+    """The column is named after people (doctor_name, doctor; or name, in a table of doctors) and its values are such names."""
+    column = c.name
+    if (_called_a_person(column) or without_number(column) == "name" and person_table(t.name)) and _full_names(c, s, True):
+        return True
     named = _names_a_person(column, PERSON_TABLES | MORE_PEOPLE)
     if not named and not (without_number(column) == "name" and _person_table(t.name, MORE_PEOPLE)):
         return False
@@ -189,9 +240,10 @@ def _luhn(digits: str) -> bool:
 def detect(db: Database) -> dict[tuple[str, str], dict]:
     """(table, column) -> {kind, label, confidence, reasons, share, test_data} for every flagged column."""
     out: dict[tuple[str, str], dict] = {}
+    texts = [(t, c) for t in db.tables for c in t.columns if c.db_type == "VARCHAR" and c.non_null > 0]
+    known = _first_names(db, texts)
+    shares = _shares(db, texts, known)
     for t in db.tables:
-        text_cols = [c for c in t.columns if c.db_type == "VARCHAR" and c.non_null > 0]
-        shares = _shares(db, t, text_cols)
         for c in t.columns:
             if c.non_null == 0:
                 continue
@@ -222,12 +274,13 @@ def detect(db: Database) -> dict[tuple[str, str], dict]:
                     out[(t.name, c.name)] = _flag("phone", "high", ["the values are numbers as long as phone numbers",
                                                                     f"the name '{c.name}' says so"], None)
                 continue
-            s = shares.get(c.name, {})
-            if "person_name" not in by_name and _people_by_value(t, c.name, s):
+            s = {**shares.get((t.name, c.name), {}), **known.get((t.name, c.name), {})}
+            if "person_name" not in by_name and _people_by_value(t, c, s):
                 by_name.add("person_name")
-            found = _judge(db, t, c.name, by_name, s)
+            found = _judge(db, t, c, by_name, s)
             if found:
                 out[(t.name, c.name)] = found
+                c.full_names = found["kind"] == "person_name" and s.get("person_name", 0.0) >= MATCH
     return out
 
 
@@ -256,26 +309,95 @@ def _phones_by_value(db: Database, t, c) -> bool:
     return bool(n) and (written + plain) / n >= MATCH
 
 
-def _shares(db: Database, t, cols) -> dict:
-    if not cols:
-        return {}
-    parts = []
-    for i, c in enumerate(cols):
-        v = f"trim(CAST({qi(c.name)} AS VARCHAR))"
-        parts.append(f"count({qi(c.name)}) AS n{i}")
-        for k, rx in PATTERNS.items():
-            parts.append(f"count(*) FILTER (WHERE regexp_full_match({v}, {ql(rx)})) AS {k}{i}")
-        parts.append(f"count(*) FILTER (WHERE regexp_full_match({v}, {ql(EXAMPLE_DOMAINS)})) AS example{i}")
-    row = db.con.execute(f"SELECT {', '.join(parts)} FROM {t.sql}").fetchone()
-    width = 2 + len(PATTERNS)
-    out = {}
-    for i, c in enumerate(cols):
-        vals = row[i * width:(i + 1) * width]
-        n = vals[0] or 0
-        res = {k: (vals[1 + j] / n if n else 0.0) for j, k in enumerate(PATTERNS)}
-        res["example"] = vals[-1] / n if n else 0.0
-        res["n"] = n
-        out[c.name] = res
+def _speaks_of_people(t, column: str) -> bool:
+    """The name can be the one of a column with names of people or addresses."""
+    return (bool(_name_kinds(column) & {"person_name", "address"}) or _names_a_person(column, PERSON_TABLES | MORE_PEOPLE)
+            or _called_a_person(column) or without_number(column) == "name" and (person_table(t.name) or _about_people(t)))
+
+
+def plain_words(expr: str, letters: str = "a-z0-9") -> str:
+    """SQL for a text in small letters, without accents, everything but these letters as spaces, single spaces."""
+    # letters that strip_accents leaves alone: Wałęsa, Sørensen, Đorđe, Weiß
+    plain = f"replace(translate(lower(strip_accents(CAST({expr} AS VARCHAR))), '\u0142\u00f8\u0111\u0131\u00f0', 'lodid'), '\u00df', 'ss')"
+    return f"trim(regexp_replace(regexp_replace({plain}, '[^{letters}]+', ' ', 'g'), ' +', ' ', 'g'))"
+
+
+def _together(columns: list[tuple]) -> list[list[tuple]]:
+    """The columns, as (table, column), in parts for one query each: small tables together, because it takes longer to prepare a query with
+    these patterns than to read a small table."""
+    out, size = [], READ_TOGETHER + 1
+    for _, some in groupby(columns, key=lambda x: x[0].name):
+        some = list(some)
+        more = some[0][0].row_count * len(some)
+        if size + more > READ_TOGETHER or len(out[-1]) >= 200:
+            out.append([])
+            size = 0
+        out[-1] += some
+        size += more
+    return out
+
+
+def _below_each_other(part: list[tuple], most: int) -> str:
+    """The values of these columns of one or more tables as rows: i, the place in the list, and v. most: rows of a table, about."""
+    tables, start = [], 0
+    for _, some in groupby(part, key=lambda x: x[0].name):
+        some = list(some)
+        tables.append(f"SELECT i + {start} AS i, v FROM {stack([f'trim(CAST({qi(c.name)} AS VARCHAR))' for _, c in some], some_rows(some[0][0], most))}")
+        start += len(some)
+    return f"({' UNION ALL '.join(tables)})"
+
+
+def _maybe_names(db: Database, columns: list[tuple]) -> list[tuple]:
+    """The columns with many different texts of the right length, some of which begin with two capital letters, among the first rows. In most
+    tables there are none, and nothing more has to be read."""
+    out = []
+    for _, some in groupby(columns, key=lambda x: x[0].name):
+        some = [(t, c) for t, c in some if c.distinct >= MANY_NAMES and not c.id_like and 2 <= ((c.profile or {}).get("length") or {}).get("avg", 0) <= 40]
+        if not some:
+            continue
+        first = db.con.execute(f"SELECT {', '.join(f'CAST({qi(c.name)} AS VARCHAR)' for _, c in some)} FROM {some[0][0].sql} LIMIT 60").fetchall()
+        for k, x in enumerate(some):
+            seen = [r[k].split() for r in first if r[k] and r[k].strip()]
+            if len(seen) < 10 or 4 * sum(len(w) > 1 and w[0][0].isalpha() and w[0][0] == w[0][0].upper() and w[-1][0] == w[-1][0].upper()
+                                         and not any(ch.isdigit() for ch in "".join(w)) for w in seen) >= len(seen):
+                out.append(x)
+    return out
+
+
+def _first_names(db: Database, columns: list[tuple]) -> dict[tuple[str, str], dict]:
+    """(table, column) -> known: the share of its values with a usual first name (Anna Fischer, Dr. Anna Fischer, or Fischer, Anna), latin: the
+    share with Latin letters. Of a large table a part of the rows is looked at."""
+    out, columns = {}, _maybe_names(db, columns)
+    if not columns:
+        return out
+    db.con.execute(f"CREATE TEMP TABLE __rp_first AS SELECT DISTINCT unnest(string_split({ql(' '.join(FIRST_NAMES.split()))}, ' ')) AS name")
+    one = "IN (SELECT name FROM __rp_first)"
+    for part in _together(columns):
+        values = f"SELECT i, v, count(*) AS n FROM {_below_each_other(part, VALUES_LOOKED_AT // len(part))} WHERE v <> '' GROUP BY i, v"
+        found = db.con.execute(f"SELECT i, sum(n), coalesce(sum(n) FILTER (WHERE yes AND w[1] NOT IN {PLACE_WORDS}), 0), "
+                               f"coalesce(sum(n) FILTER (WHERE w[1] <> ''), 0) FROM (SELECT i, n, w, w[1] {one} OR w[2] {one} OR w[-1] {one} AS yes "
+                               f"FROM (SELECT i, n, string_split({plain_words('v')}, ' ') AS w FROM ({values}))) GROUP BY i").fetchall()
+        out |= {(part[i][0].name, part[i][1].name): {"known": int(known) / int(n), "latin": int(latin) / int(n)} for i, n, known, latin in found}
+    db.con.execute("DROP TABLE __rp_first")
+    return out
+
+
+def _shares(db: Database, columns: list[tuple], known: dict) -> dict[tuple[str, str], dict]:
+    """(table, column) -> the share of its values that fit each pattern. Where values repeat, each is tested once. The patterns that count
+    only for a column of people are left out for the others: DuckDB prepares a pattern with the letters of all scripts anew for every query, which
+    takes longer than all the rest in a small table."""
+    out, groups = {}, {}
+    for t, c in columns:
+        people = _speaks_of_people(t, c.name) or known.get((t.name, c.name), {}).get("known", 0.0) >= MANY_KNOWN
+        groups.setdefault((people, c.distinct <= c.non_null / 4), []).append((t, c))
+    for (people, repeat), some in groups.items():
+        tests = {k: rx for k, rx in {**PATTERNS, "example": EXAMPLE_DOMAINS}.items() if people or k not in FOR_PEOPLE}
+        fits = ", ".join(f"coalesce(sum(n) FILTER (WHERE regexp_full_match(v, {ql(rx)})), 0)" for rx in tests.values())
+        for part in _together(some):
+            values = f"{_below_each_other(part, ROWS_TESTED)} WHERE v IS NOT NULL"
+            values = f"SELECT i, v, count(*) AS n FROM {values} GROUP BY i, v" if repeat else f"SELECT i, v, 1 AS n FROM {values}"
+            for i, n, *found in db.con.execute(f"SELECT i, sum(n), {fits} FROM ({values}) GROUP BY i").fetchall():
+                out[(part[i][0].name, part[i][1].name)] = {k: int(x) / int(n) for k, x in zip(tests, found)}
     return out
 
 
@@ -284,7 +406,8 @@ def _flag(kind, confidence, reasons, share, test_data=False) -> dict:
             "share": None if share is None else round(share, 4), "test_data": test_data}
 
 
-def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
+def _judge(db: Database, t, c, by_name: set, s: dict) -> dict | None:
+    col = c.name
     # address_id, customer_email_key: a reference to a row, not the personal data itself
     if split_key_suffix(col)[1] in ("id", "key", "code", "fk", "ref", "uuid", "guid"):
         by_name = by_name & {"national_id", "card_number"}
@@ -309,7 +432,9 @@ def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
             share = share * _luhn_share(db, t, col)
         if kind == "phone" and not named and share >= MATCH:
             share = share if _written_as_phones(db, t, col) else 0.0
-        if kind == "person_name" and not named:
+        by_values = kind == "person_name" and not named and not _of_things(col) and _full_names(c, s, False) and (
+            s["known"] >= HALF or without_number(col) != "name" or not _of_things(t.name))  # hotels.name: Victoria Lodge, Savoy Palace
+        if kind == "person_name" and not named and not by_values:
             share = 0.0  # capitalised words alone are not enough: names of products, cities, ...
         conf = None
         reasons = []
@@ -321,6 +446,8 @@ def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
             conf, share = "medium", s["any_case"]  # patient_name: Alice, Bruno; anna garcia
         if share >= HALF:
             reasons.append(f"{share * 100:.0f}% of the values look like {PLURALS[kind]}")
+        if by_values:
+            reasons.append("many of them have a usual first name in them")
         if named:
             reasons.append(f"a '{col}' column in a table of people ({t.name})" if without_number(col) == "name"
                            else f"the name '{col}' says so")
@@ -334,7 +461,7 @@ def _judge(db: Database, t, col: str, by_name: set, s: dict) -> dict | None:
     if best:
         return best
     for kind in sorted(by_name):  # the name says so, the values do not show it
-        if kind != "date_of_birth":
+        if kind != "date_of_birth" and normalize(col).split("_")[-1] not in ABOUT_IT:
             return _flag(kind, "low", [f"the name '{col}' says so, but the values do not look like "
                                        f"{PLURALS[kind]} (masked, hashed or something else)"], s.get(kind, 0.0))
     return None

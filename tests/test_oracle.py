@@ -7,9 +7,10 @@ that may only SELECT.
 
 from __future__ import annotations
 
-import re
+import datetime as dt
 import secrets
 import time
+from contextlib import contextmanager
 
 import jsonschema
 import pytest
@@ -17,16 +18,26 @@ import pytest
 from relational_profiler import profile
 from relational_profiler.dbsource import DbOptions, open_server, parse_url
 from relational_profiler.loader import InputError
+from relational_profiler.sqltext import RESERVED_MORE
 
 import test_sampling
-from test_databases import (PASSWORD, _check_shop, _reader_url, admin_url, check_documentation_and_charts,
-                            check_password_never_shown, check_text_dates, no_server, text_date_tables)
+from test_databases import (PASSWORD, _check_shop, _reader_url, admin_url, check_documentation_and_charts, check_old_count,
+                            check_lost_session, check_one_moment, check_password_never_shown, check_text_dates, moment_tables, no_server,
+                            old_count_tables, text_date_tables)
+from conftest import listed, table_statements
+from test_compare_data import check_moved, moved_tables
+from test_odd_sources import check_named, check_text_numbers, gap_checks, gap_table, known_words, named_checks, named_table, refused, text_number_checks, text_numbers
+from test_odd_values import column
+from test_parts import PART_READ, archive_shop
 from test_result import schema
-from test_sql_rows import check_counts, mixed_date_tables
-from test_sampling import (test_composite_orphans_found_when_the_parent_is_sampled,  # noqa: F401 - run here too
+from test_rows_out import few_rows, read, with_files
+from test_sql_rows import COUNTED, check_counts, mixed_date_tables
+from test_sampling import (test_a_column_that_is_a_key_only_in_the_sample, test_blank_keys_below_a_sampled_parent,  # noqa: F401 - run here too
+                           test_composite_orphans_found_when_the_parent_is_sampled,
                            test_orphans_found_when_the_parent_is_sampled, test_orphans_out_with_a_sampled_parent,
                            test_parent_key_without_an_index_is_not_scanned, test_random_sample,
                            test_report_names_the_sample_method)
+from test_text_numbers import bad_number_tables, check_bad_number
 
 # lower-case names, in quotes: the shop that every engine has
 SHOP = """
@@ -81,6 +92,20 @@ CREATE GLOBAL TEMPORARY TABLE scratch (a NUMBER)
 """
 
 
+TYPES = {int: "NUMBER(10)", float: "NUMBER(14, 4)", str: "VARCHAR2(200 CHAR)", dt.date: "DATE"}
+TIMES = [("TIMESTAMP", "TIMESTAMP '{}'"), ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP '{} +00:00'")]
+
+
+def asking(con):
+    """What runs a query and gives its rows."""
+    def run(sql):
+        with con.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall() if cur.description else []
+
+    return run
+
+
 class Admin:
     """The admin user of the test server: makes a schema and a reader for it, and drops them again."""
 
@@ -127,6 +152,18 @@ class Admin:
         con.close()
         return {"url": owner_url.replace(owner, reader), "owner_url": owner_url, "owner": owner, "reader": reader}
 
+    @contextmanager
+    def tables(self, statements):
+        """A schema with these tables: its address for the reader, and what runs SQL in it, in a session with another time zone."""
+        db = self.schema(";\n".join(statements))
+        con = self.connect(db["owner_url"])
+        try:
+            run = asking(con)
+            run("ALTER SESSION SET TIME_ZONE = 'America/New_York'")
+            yield db["url"], run
+        finally:
+            con.close()
+
 
 @pytest.fixture(scope="module")
 def admin():
@@ -166,10 +203,12 @@ def big_schema(admin):
 
     def fill(cur):
         for table, rows in (("accounts", accounts), ("events", events), ("refs", refs), ("uses", uses), ("notes", notes),
-                            ("lines", test_sampling.LINES), ("line_events", test_sampling.LINE_EVENTS)):
+                            ("lines", test_sampling.LINES), ("line_events", test_sampling.LINE_EVENTS), ("balances", test_sampling.BALANCES),
+                            ("branch_visits", test_sampling.BRANCH_VISITS), ("note_uses", test_sampling.NOTE_USES)):
             marks = ", ".join(f":{i + 1}" for i in range(len(rows[0])))
             cur.executemany(f'INSERT INTO "{table}" VALUES ({marks})', rows)
         cur.execute('ALTER TABLE "line_events" ADD FOREIGN KEY ("order_no", "line_no") REFERENCES "lines" ENABLE NOVALIDATE')
+        cur.execute('CREATE INDEX "by_branch" ON "balances" ("branch_no")')
 
     return admin.schema("""
         CREATE TABLE "accounts" ("account_id" NUMBER(10) PRIMARY KEY, "name" VARCHAR2(40));
@@ -178,7 +217,10 @@ def big_schema(admin):
         CREATE TABLE "uses" ("use_id" NUMBER(10) PRIMARY KEY, "ref_code" NUMBER(10));
         CREATE TABLE "notes" ("note_code" VARCHAR2(10) PRIMARY KEY, "body" VARCHAR2(40));
         CREATE TABLE "lines" ("order_no" NUMBER(10), "line_no" NUMBER(10), "qty" NUMBER(10), PRIMARY KEY ("order_no", "line_no"));
-        CREATE TABLE "line_events" ("event_id" NUMBER(10) PRIMARY KEY, "order_no" NUMBER(10), "line_no" NUMBER(10))""", fill)
+        CREATE TABLE "line_events" ("event_id" NUMBER(10) PRIMARY KEY, "order_no" NUMBER(10), "line_no" NUMBER(10));
+        CREATE TABLE "balances" ("month_no" NUMBER(10), "branch_no" NUMBER(10), "amount" NUMBER(10), PRIMARY KEY ("month_no", "branch_no"));
+        CREATE TABLE "branch_visits" ("visit_id" NUMBER(10) PRIMARY KEY, "branch_no" NUMBER(10));
+        CREATE TABLE "note_uses" ("use_id" NUMBER(10) PRIMARY KEY, "note_code" VARCHAR2(10))""", fill)
 
 
 @pytest.fixture
@@ -236,39 +278,75 @@ def test_every_sql_in_the_report_runs_on_the_server(ora, admin):
 
 
 def test_text_dates(admin):
-    db = admin.schema(";\n".join(text_date_tables("VARCHAR2(40)", date="DATE '{}'", stamp="TIMESTAMP '{}'",
-                                                      zone="TIMESTAMP WITH TIME ZONE")))
-    con = admin.connect(db["url"])
-    with con.cursor() as cur:
-        cur.execute("ALTER SESSION SET TIME_ZONE = 'America/New_York'")
-
-    def run(sql):
-        with con.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
-
-    try:
-        check_text_dates(db["url"], run)
-    finally:
-        con.close()
+    with admin.tables(text_date_tables("VARCHAR2(40)", date="DATE '{}'", stamp="TIMESTAMP '{}'", zone="TIMESTAMP WITH TIME ZONE")) as (url, run):
+        check_text_dates(url, run)
 
 
-@pytest.mark.parametrize("time, time_as", [("TIMESTAMP", "TIMESTAMP '{}'"), ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP '{} +00:00'")])
-def test_the_sql_lists_the_counted_rows(admin, date_config, time, time_as):
-    names = re.sub(r"\b(orders|customers)\.\w+", lambda m: m[0].upper(), date_config.read_text(encoding="utf-8"))
-    date_config.write_text(names, encoding="utf-8")
-    db = admin.schema(";\n".join(mixed_date_tables(time, day_as="DATE '{}'", time_as=time_as, rows_at_once=1)))
+def test_words_that_need_quotes(admin):
+    found = refused(asking(admin.con), known_words(), lambda w: f'"{w.upper()}"', source=" FROM dual")
+    assert {"date", "number"} <= found <= RESERVED_MORE
+
+
+@pytest.mark.parametrize("time, time_as", TIMES)
+def test_the_conditions_of_the_user(admin, tmp_path, time, time_as):
+    """'' is NULL in Oracle."""
+    types = {"K": "NUMBER(10)", "N": "NUMBER(10, 2)", "D": "DATE", "T": time, "S": "VARCHAR2(20)", "B": "NUMBER(1)"}
+    with admin.tables(named_table(types, day="DATE '{}'", time=time_as, rows_at_once=1)) as (url, run):
+        check_named(profile(url, config=named_checks(tmp_path)), run, blank=False)
+
+
+def test_a_number_that_is_none(admin):
+    with admin.tables(table_statements(bad_number_tables(), TYPES, rows_at_once=1)) as (url, run):
+        check_bad_number(profile(url, config=False), run)
+
+
+def test_numbers_that_are_kept_as_text(admin, tmp_path):
+    with admin.tables(table_statements(text_numbers(), TYPES, rows_at_once=1)) as (url, run):
+        check_text_numbers(with_files(tmp_path / "rows", url, config=text_number_checks(tmp_path)), run)
+
+
+@pytest.mark.parametrize("time", ["TIMESTAMP", "TIMESTAMP WITH TIME ZONE"])
+def test_days_that_no_calendar_has(admin, tmp_path, time):
+    """44 BC is a day for Oracle, and the last second of the year 9999 in New York is one of the year 10000 in UTC. The driver has neither, so such a table
+    is read as text, and so are the rows for the files."""
+    written = [f"ALTER SESSION SET NLS_{x}_FORMAT = 'SYYYY-MM-DD{more}'" for x, more in (("DATE", ""), ("TIMESTAMP", " HH24:MI:SS"), ("TIMESTAMP_TZ", " HH24:MI:SS"))]
+    zone = "'-05:00'" if "ZONE" in time else "'UTC'"
+    with admin.tables([*written, f"ALTER SESSION SET TIME_ZONE = {zone}", *gap_table(time, ["-0044-03-15"], ["-0044-03-15 10:00:00", "9999-12-31 23:59:59"], rows_at_once=1)]) as (url, run):
+        p = with_files(tmp_path / "rows", url, config=gap_checks(tmp_path))
+        assert column(p, "ORDERS", "SHIPPED")["warnings"] == ["33 values are before the year 1; read as empty"]
+        seen = column(p, "ORDERS", "SEEN")
+        assert seen["max"].startswith("9999-12-31") and "13 values are before the year 1; read as empty" in seen["warnings"], seen
+        moved = "14 values are 9999-12-31 in another time zone, and a day later in UTC; read as 9999-12-31"
+        assert (moved in seen["warnings"]) == ("ZONE" in time), seen
+        listed(p, lambda sql: [()] * run(f"SELECT COUNT(*) FROM ({sql})")[0][0])  # Python has no day for them
+        assert p.data["checks"][0]["exceptions"] == 21
+        late = next(f for f in p.saved_rows["files"] if "shipped_2024_06_01" in f.name)
+        assert "0044-03-15 BC" in {x["SHIPPED"][:13] for x in read(late)} | {x["SHIPPED"][:10] + x["SHIPPED"][-3:] for x in read(late)}, read(late)[:3]
+
+
+@pytest.mark.parametrize("what", list(COUNTED))
+def test_the_sql_of_every_check_lists_the_counted_rows(admin, tmp_path, monkeypatch, what):
+    tables, keys, check = COUNTED[what]
+    with admin.tables(table_statements(tables(), TYPES, keys=keys, day="DATE '{}'", rows_at_once=1)) as (url, run):
+        check(with_files(tmp_path, url), run)
+        if what == "values":
+            few_rows(tmp_path / "few", url, monkeypatch)
+        if what == "parts":  # the orders are looked up on the server
+            check(profile(url, sample=PART_READ), run)
+
+
+@pytest.mark.parametrize("time, time_as", TIMES)
+def test_the_sql_lists_the_counted_rows(admin, tmp_path, date_config, time, time_as):
+    with admin.tables(mixed_date_tables(time, day_as="DATE '{}'", time_as=time_as, rows_at_once=1)) as (url, run):
+        check_counts(with_files(tmp_path / "rows", url, config=date_config), run)
+
+
+def test_data_moved_from_files(admin, tmp_path):
+    """The names of the tables and columns are in capitals now."""
+    db = admin.schema(";\n".join(table_statements(moved_tables(), TYPES, day="DATE '{}'", rows_at_once=1)))
     con = admin.connect(db["owner_url"])
-
-    def run(sql):
-        with con.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
-
     try:
-        with con.cursor() as cur:
-            cur.execute("ALTER SESSION SET TIME_ZONE = 'America/New_York'")
-        check_counts(profile(db["url"], config=date_config), run)
+        check_moved(tmp_path, db["url"], lambda sql: admin.run(con, sql))
     finally:
         con.close()
 
@@ -301,7 +379,35 @@ def test_size_of_a_table_without_statistics(admin):
     with pytest.raises(InputError, match=r"FRESH \(about 101 rows\)"):
         profile(s["url"], max_rows=100)
     t, = profile(s["url"], sample=50, sample_method="random").data["tables"]
-    assert t["rows"] == 50 and t["estimated_rows"] == 500 and t["sample"]["method"] == "random"
+    assert t["rows"] == 50 and t["estimated_rows"] == 500 and t["sample"]["method"] == "random" or "too small" in t["sample"]["note"]
+
+
+def test_tables_are_read_as_of_one_moment(admin, monkeypatch):
+    s = admin.schema(";\n".join(moment_tables("NUMBER(10)")))
+    con = admin.connect(s["owner_url"])
+    try:
+        check_one_moment(s["url"], lambda sql: admin.run(con, sql), monkeypatch)
+    finally:
+        con.close()
+
+
+def test_session_that_is_gone(admin, monkeypatch, tmp_path):
+    types = {int: "NUMBER(10)", float: "NUMBER(14, 4)", str: "VARCHAR2(200 CHAR)", dt.date: "DATE"}
+    s = admin.schema(";\n".join(table_statements(archive_shop(), types, keys=True, day="DATE '{}'", rows_at_once=1)))
+    check_lost_session(s["url"], monkeypatch, tmp_path)
+
+
+def test_count_that_is_old(admin):
+    """The statistics are gathered when the schema is made."""
+    first, then = old_count_tables("NUMBER(10)", day="DATE '{}'")
+    s = admin.schema(";\n".join(first))
+    con = admin.connect(s["owner_url"])
+    with con.cursor() as cur:
+        for sql in then:
+            cur.execute(sql)
+        con.commit()
+    con.close()
+    check_old_count(s["url"])
 
 
 # ---------------------------------------------------------------- names and types

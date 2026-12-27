@@ -1,7 +1,8 @@
 # Accuracy
 
 Every check here is a guess of some kind, so this page says how often the guesses were right, weak results included.
-All numbers come from [scripts/test_bench.py](../scripts/test_bench.py) and
+The numbers come from [scripts/test_bench.py](../scripts/test_bench.py),
+[scripts/planted_errors.py](../scripts/planted_errors.py) and
 [scripts/real_data_check.py](../scripts/real_data_check.py), which you can run yourself.
 
 - **Precision**: of what was reported, the share that is right. 100% means no false alarms.
@@ -22,10 +23,10 @@ different random errors.
 | Dataset | links | orphans | totals | dates | rules | duplicates | personal data |
 |---|---|---|---|---|---|---|---|
 | Sakila | 100% / 100% | 100% / 100% | 100% / 100% | 100% / 100% | 100% / 100% | 100% / 80% | 100% / 100% |
-| nycflights13 | 100% / 60% | 100% / 100% | - | - | 100% / 26.2% | - | - |
-| Oracle customer_orders | 100% / 100% | 100% / 100% | 100% / 100% | - | 100% / 68.4% | 100% / 80% | 100% / 100% |
-| Oracle human_resources | 100% / 90% | 100% / 100% | - | 100% / 100% | - | 100% / 90% | 100% / 100% |
-| **All** | **100% / 93.3%** | **100% / 100%** | **100% / 100%** | **100% / 100%** | **100% / 70.5%** | **100% / 83.3%** | **100% / 100%** |
+| nycflights13 | 100% / 60% | 100% / 100% | - | - | 100% / 21.4% | - | - |
+| Oracle customer_orders | 100% / 100% | 100% / 100% | 100% / 100% | - | 100% / 63.2% | 100% / 80% | 100% / 100% |
+| Oracle human_resources | 100% / 100% | 100% / 100% | - | 100% / 100% | - | 100% / 90% | 100% / 100% |
+| **All** | **100% / 95.6%** | **100% / 100%** | **100% / 100%** | **100% / 100%** | **100% / 67.5%** | **100% / 83.3%** | **100% / 100%** |
 
 **Development datasets**
 
@@ -33,9 +34,9 @@ different random errors.
 |---|---|---|---|---|---|---|---|
 | Chinook | 100% / 90.9% | 100% / 100% | 100% / 100% | - | 100% / 100% | 100% / 100% | 100% / 100% |
 | Northwind | 100% / 90.9% | 100% / 100% | 100% / 100% | 100% / 100% | 100% / 100% | 100% / 100% | 100% / 100% |
-| OurAirports | 100% / 100% | 100% / 100% | - | - | 100% / 100% | - | - |
+| OurAirports | 100% / 100% | 100% / 100% | - | - | 100% / 91.7% | - | - |
 | F1DB | 100% / 81.4% | 100% / 100% | 100% / 84.7% | 100% / 20% | 100% / 55.6% | 100% / 100% | 100% / 100% |
-| **All** | **100% / 85.1%** | **100% / 100%** | **100% / 85.7%** | **100% / 91.1%** | **100% / 88%** | **100% / 100%** | **100% / 100%** |
+| **All** | **100% / 85.1%** | **100% / 100%** | **100% / 85.7%** | **100% / 91.1%** | **100% / 86.3%** | **100% / 100%** | **100% / 100%** |
 
 Tables show precision / recall. "-" means that there was nothing of that kind to find, and nothing was reported. Links and
 personal data are counted per column, everything else per row. "All" adds up the counts, so datasets with many rows
@@ -49,17 +50,22 @@ except for the rules on Sakila (recall 97% instead of 100%).
 ### Development and held-out datasets
 
 The **development** datasets were looked at in detail while the checks were improved, so their numbers flatter the tool.
-The **held-out** datasets were kept aside: only their totals were seen, never which rows were right or wrong, and nothing
-was changed because of a case in them. Trust those more. What you should know about them:
+The **held-out** datasets were kept aside, and nothing was changed because of a case in them. Trust those more. What you should
+know about them:
 
 - Their totals were seen more than once, so they are not a perfectly clean test. For example, links between short codes
   (airline and airport codes) were added after a total had shown that all of them were missed in nycflights13.
+- Until version 0.1.1 only their totals were seen, never which rows were right or wrong. For version 0.2.0 every change was tried on all
+  data, these datasets included, and each difference in the findings was looked at. So single cases in them were seen, for example that
+  the link from `departments.manager_id` to the employees is found now. No check was made or changed because of them.
 - Sakila's original data was already known (see the next section); its planted and messy forms were not looked at.
 - F1DB was kept aside at first. It showed a real weakness in the rules, so we opened it, fixed the cause (a column that says
   what *kind* of row it is was treated like a status), and count it as development data.
 - The answer key was corrected where a run showed that the key itself was wrong. For example, Sakila's
   `customer.create_date` is the day the data was loaded, not the day a customer signed up, so nearly every rental is
   "before" it. The report says so in a note instead of listing 16,000 rows.
+- Two single tables of nycflights13 (its planes and its weather) are among the 475 public tables that were read while the search for
+  [values that look wrong](#values-and-rows-that-look-wrong) was built.
 - One such correction was made inside a held-out dataset. In Oracle's human_resources, the check reported 4 rows that were
   not planted and counted as wrong (60% precision for dates). We then opened those rows to check the key: they are in Oracle's own file. Employee 101 was hired in September 2015 and has job history from
   2007 and 2011; employee 200 was hired in September 2013 and has job history from 2005 and 2012. The key now counts them as
@@ -70,9 +76,10 @@ was changed because of a case in them. Trust those more. What you should know ab
 - **Links whose name gives no hint** are held back on purpose (see [small numbers that match by chance](links.md#small-numbers-that-match-by-chance)). This is where
   most missed links come from: Chinook's `SupportRepId`, Northwind's `ShipVia`, F1DB's `year` columns that point at a table
   of seasons.
-- **Rules** have the lowest recall. A misspelling is only reported when it is seen at most twice, is one letter off and
-  sits next to a much more common value, and only in columns with few different values. A deciding column that repeats too
-  rarely is not trusted either.
+- **Rules** have the lowest recall. A misspelling is only reported when it is seen at most twice, has one letter missing, doubled or
+  swapped, and sits next to a much more common value, and only in columns with few different values. With another letter in it, it is
+  listed as possible only, unless a second column settles it, because another letter can make another word (`Shirts` and `Skirts`).
+  Version 0.1.1 reported those as sure, too, so its recall was up to 3 points higher here. A deciding column that repeats too rarely is not trusted either.
 - **Dates**: pairs are found by column names. In F1DB, a race date before its own qualifying day is missed, because no
   rule knows those names; one line in the [links file](links-file.md) adds the pair.
 - **Totals**: F1DB's tyre makers have totals that the check does not connect to the right child table.
@@ -87,6 +94,32 @@ was changed because of a case in them. Trust those more. What you should know ab
 - Dates kept as text in a database: these runs read CSV files. The package's own tests cover SQLite, DuckDB, Parquet, SQL
   dumps, DataFrames and the five database servers.
 - Links that a sampled run finds: see [Large files](large-files.md).
+- [Values and rows that look wrong](values.md), and most rules between tables: see the next section.
+
+## Values and rows that look wrong
+
+No public dataset comes with a list of its wrong values, so the [values and rows that look wrong](values.md) and the
+[rules between tables](rules.md) were checked in two other ways. All of this data was used while the checks were built. Read the numbers
+as a description, not as a test on data that the tool had never seen.
+
+**One mistake at a time.** [scripts/planted_errors.py](../scripts/planted_errors.py) makes a small shop without any mistake, and then plants
+60 kinds of them, one after the other: stand-ins, other spellings, broken letters, what spreadsheets do to numbers and codes, copies of
+rows, rows that are missing in another table, wrong totals, counts and averages.
+
+| Result | Kinds of mistakes |
+|---|---:|
+| named under "What needs attention", with the right column and the right number of rows | 57 |
+| listed as possible only: negative quantities and negative prices, which can be returned goods or corrections | 2 |
+| missed: one table writes `ORD-12` where the other has `12` | 1 |
+
+About the shop without a mistake the report says nothing, except that it holds personal data.
+
+**Real files.** 475 public tables from four collections of example data were profiled: [Rdatasets](https://vincentarelbundock.github.io/Rdatasets/),
+[TidyTuesday](https://github.com/rfordatascience/tidytuesday), [vega-datasets](https://github.com/vega/vega-datasets) and
+[seaborn-data](https://github.com/mwaskom/seaborn-data). The report names 221 things under "What needs attention" and lists 52 more as
+possible. We read them one by one, and each one is really in the file: a rocket that starts in the year 2918, a wind of 1,048 miles an hour,
+`Children?s Day`, 146 rows that are there twice. Whether it matters is another question: `Nigeria` next to `NIGERIA` may do no harm. How many
+mistakes in these files were missed, nobody can say.
 
 ## Real databases as they are
 
@@ -95,25 +128,32 @@ to be found from the data. A new check must add no wrong finding here.
 
 | Database | Tables | Rows | Links found / declared | Wrong links | Time |
 |---|---:|---:|---:|---:|---:|
-| Chinook | 11 | 15,607 | 10 / 11 | 0 | 6 s |
-| Northwind (SQLite version) | 13 | 625,890 | 10 / 13 | 0 | 6 s |
-| Sakila (SQLite version) | 16 | 46,273 | 21 / 22 | 0 | 5 s |
+| Chinook | 11 | 15,607 | 10 / 11 | 0 | 3 s |
+| Northwind (SQLite version) | 13 | 625,890 | 10 / 13 | 0 | 5 s |
+| Sakila (SQLite version) | 16 | 46,273 | 21 / 22 | 0 | 3 s |
 
 The misses: `Customer.SupportRepId` and `Orders.ShipVia` have names that give no hint (both are listed under "Not taken as
-links", with the right table among the fits), one table is empty and one column is always empty. The rules and duplicates searches find
-nothing wrong on any of the three. The keys of more than one column that are found this way are the ones the databases
+links", with the right table among the fits), one table is empty and one column is always empty. The searches for broken rules and for
+duplicates put nothing under "What needs attention" on any of the three. The keys of more than one column that are found this way are the ones the databases
 declare (`PlaylistTrack (PlaylistId, TrackId)`, `Order Details (OrderID, ProductID)`, `film_actor (actor_id, film_id)`).
 Sakila read from its own SQL scripts (`schema.sql` and `insert-data.sql`) gives the same result as the SQLite file.
 
-One finding is real and in the original data: in this version of Northwind, 1,337 of 16,282 orders are dated before the
-hire date of the employee who took them.
+Some findings are real and in the original data. In this version of Northwind, 1,337 of 16,282 orders are dated before the hire date of the
+employee who took them, 570 addresses hold a space that cannot be seen, and one supplier is in `Sweden` with a space behind it. In Sakila, five
+payments belong to no rental, and in Chinook one composer's name is written with two spaces.
+
+The three other held-out datasets were read as they are, too, once, at the end of the work on version 0.2.0. What needs attention there is
+really in the data: the four rows of human_resources that are described above, 563 of 25,000 flights in nycflights13 that go to airports and
+3,594 with planes that its lists do not have, and a wind of 1,048 miles an hour. One note with low confidence is wrong: it takes the web
+addresses of the stores in customer_orders for street addresses.
 
 Timings on a Windows laptop with 8 GB of memory.
 
 ## The data
 
 The datasets are the work of their authors, used here under their licences only to test the profiler. Their data is not
-included in this repository, and their authors have no connection with this project.
+included in this repository, and their authors have no connection with this project. The four collections named
+[above](#values-and-rows-that-look-wrong) hold datasets of many authors and licences; the table lists the others.
 
 | Dataset | Source used | Licence |
 |---|---|---|

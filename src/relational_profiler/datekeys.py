@@ -64,10 +64,10 @@ def whole_days(db: Database, t: Table, c: Column) -> bool:
     return not db.con.execute(f"SELECT 1 FROM {t.sql} WHERE {q} <> date_trunc('day', {q}) LIMIT 1").fetchall()
 
 
-def _fact(c: Column) -> bool | None:
+def _fact(t: Table, c: Column) -> bool | None:
     """True: the column says something about the day itself (month, is_holiday). None: a remark, or yes or no, which says
     nothing about the table. False: anything else, such as an amount."""
-    words = [singular(w) for w in normalize(c.name).split("_")]
+    words = [singular(w) for w in normalize(t.said[c.name]).split("_")]
     if all(w in FACT_WORDS or w.isdigit() or JOINED.fullmatch(w) for w in words):
         return True if any(w in DAY_FACTS or JOINED.fullmatch(w) for w in words) else None
     return None if c.kind == "boolean" else False
@@ -79,9 +79,19 @@ def _is_calendar(t: Table, key: Column, words: list[str], dense: bool) -> bool:
         return True  # calendar, fiscal_calendar, dim_date
     others = [c for c in t.columns if c is not key]
     if set(words) & CALENDAR_WORDS or words in (["date"], ["day"]):  # calendar_us; calendar_sales and days may hold amounts
-        return not any(c.kind in ("integer", "decimal") and _fact(c) is False for c in others)
-    facts = [_fact(c) for c in others]
+        return not any(c.kind in ("integer", "decimal") and _fact(t, c) is False for c in others)
+    facts = [_fact(t, c) for c in others]
     return dense and False not in facts and facts.count(True) >= 2
+
+
+def _called(t: Table) -> list[str]:
+    words = [singular(w) for w in re.sub("^dim(?=date|day|calendar)|(?<=date|.day)dim$", "", normalize(t.name)).split("_")]
+    return [w for w in words if w not in ("dim", "tbl", "table", "lookup", "ref") and not w.isdigit()]
+
+
+def is_calendar_of(t: Table, c: Column) -> bool:
+    """The same for a table whose key holds days written as numbers (20250314)."""
+    return _is_calendar(t, c, _called(t), dense=True)
 
 
 def day_table(db: Database, t: Table, c: Column) -> str | None:
@@ -89,8 +99,7 @@ def day_table(db: Database, t: Table, c: Column) -> str | None:
     nearly every day has a row), or None, not a table about days. c: a column without repeated or empty values."""
     if not holds_dates(c) or not whole_days(db, t, c):
         return None
-    words = [singular(w) for w in re.sub("^dim(?=date|day|calendar)|(?<=date|.day)dim$", "", normalize(t.name)).split("_")]
-    words = [w for w in words if w not in ("dim", "tbl", "table", "lookup", "ref") and not w.isdigit()]
+    words = _called(t)
     if _is_calendar(t, c, words, dense=False):
         return "calendar"
     first, last, rows = db.con.execute(
@@ -102,7 +111,7 @@ def day_table(db: Database, t: Table, c: Column) -> str | None:
     return "daily" if set(words) & DAILY_WORDS else "dense" if c.position == 0 else None
 
 
-def date_links(db: Database, keys: dict, named: list[tuple], ignored, confirm, computed: dict) -> None:
+def date_links(db: Database, keys: dict, named: list[tuple], ignored, whole, computed: dict) -> None:
     """Add the links between dates to `computed` (see keys.find_links). named: declared and accepted links, which are
     compared whatever they are."""
     chosen = {t: next((k for k in ks if k.chosen), None) for t, ks in keys.items()}
@@ -130,12 +139,12 @@ def date_links(db: Database, keys: dict, named: list[tuple], ignored, confirm, c
                         wanted.append(p)
             for pt, pc, what in wanted:
                 key = (ct.name, cc.name, pt.name, pc.name)
-                comp = _compare(db, ct, cc, pt, pc, what, confirm)
+                comp = _compare(db, ct, cc, pt, pc, what, whole)
                 if comp and (key not in computed or computed[key]["score"] < comp["score"]):
                     computed[key] = comp
 
 
-def _compare(db: Database, ct: Table, cc: Column, pt: Table, pc: Column, what: str | None, confirm) -> dict | None:
+def _compare(db: Database, ct: Table, cc: Column, pt: Table, pc: Column, what: str | None, whole) -> dict | None:
     v, k = as_text(cc, pc)(""), as_text(pc, cc)("")
     if pt.sampled and k != f"CAST({qi(pc.name)} AS VARCHAR)":
         return None  # the lookups in the full key compare the values as they were read
@@ -143,8 +152,10 @@ def _compare(db: Database, ct: Table, cc: Column, pt: Table, pc: Column, what: s
         f"SELECT count(*), count(*) FILTER (WHERE v IN (SELECT {k} FROM {pt.sql} WHERE {qi(pc.name)} IS NOT NULL)) "
         f"FROM (SELECT DISTINCT {v} AS v FROM {ct.sql} WHERE {qi(cc.name)} IS NOT NULL)").fetchall()[0]
     pd, note = pc.distinct, None
-    if pt.sampled and confirm is not None:
-        found, note = confirm(ct.name, cc.name, pt.name, pc.name)
+    if pt.sampled and whole is not None:
+        if what not in (None, "declared") and whole.is_key(pt.name, [pc.name]) is False:
+            return None  # a row per day in the rows that were read, and more in the others
+        found, note = whole.values(ct.name, cc.name, pt.name, pc.name)
         e, pd = e if found is None else found, max(pd, pt.estimated_rows or 0)
     if not cd or (not e and what):
         return None

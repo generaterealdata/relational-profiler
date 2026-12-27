@@ -68,6 +68,8 @@ def main() -> None:
         if i == 33:
             city = "Tacoma"  # planted: zip 98101 is Seattle everywhere else
         signup = dt.date(2025, 1, 1) + dt.timedelta(days=(i * 37) % 360)
+        if i == 47:
+            signup = dt.date(1900, 1, 1)  # planted: a date that stands for "not known"
         customers.append([i, f"{first} {last}", f"{first.lower()}.{last.lower()}{i}@example.com", city, zipc,
                           signup.isoformat(), rnd.choice(["retail", "retail", "trade"])])
     # planted: customer 58 is customer 14 entered again, with a typo in the name and the same e-mail address
@@ -83,8 +85,12 @@ def main() -> None:
     for i in range(1, 41):
         sku = f"{(i * 37) % 1000 + 100:06d}"
         price = round(rnd.uniform(1.5, 80), 2)
-        products.append([sku, f"{ITEMS[i % len(ITEMS)]} {i}", CATEGORIES[i % len(CATEGORIES)], money(price),
-                         1 + i % 4])
+        name, category = f"{ITEMS[i % len(ITEMS)]} {i}", CATEGORIES[i % len(CATEGORIES)]
+        if i == 27:
+            name = "D\u00c3\u00a9cor brush 27"  # planted: D\u00e9cor, saved in one encoding and read in another
+        if i == 32:
+            category = "paint"  # planted: Paint everywhere else
+        products.append([sku, name, category, money(price), 1 + i % 4])
     write("products", ["sku", "name", "category", "unit_price", "warehouse_id"], products)
     prices = {p[0]: float(p[3]) for p in products}
     skus = list(prices)

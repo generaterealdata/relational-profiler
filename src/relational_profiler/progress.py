@@ -26,8 +26,11 @@ STEPS = {
     "dates": ("Checking dates", 1),
     "rules": ("Looking for rules", 20),
     "duplicates": ("Looking for duplicates", 3),
+    "values": ("Looking for odd values", 12),
     "checks": ("Running your checks", 2),
+    "files": ("Writing the rows of the findings", 4),
     "statistics": ("Working out the statistics", 35),
+    "rows": ("Comparing the rows", 10),
     "write": ("Writing the pages", 3),
 }
 LONG_RUN = 30  # seconds: shorter runs show no estimate

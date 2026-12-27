@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -25,7 +26,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .util import n_of
 from .loader import Database, DeclaredFK, InputError, ReadOptions, typed_from_raw, connect, qi, ql
 from .names import id_like_name
-from .servers import FIRST_ROWS, INT_TYPES, MySQL, Postgres, Rel, Server, cell
+from .servers import INT_TYPES, MySQL, Postgres, Rel, Server, cell
 
 SCHEMES = {"postgresql": "postgresql", "postgres": "postgresql", "postgresql+psycopg": "postgresql",
            "mysql": "mysql", "mysql+pymysql": "mysql", "mariadb": "mysql", "mariadb+pymysql": "mysql",
@@ -35,6 +36,7 @@ EXAMPLE_URLS = ("postgresql://user@host/dbname, mysql://user@host/dbname, sqlser
                 "oracle://user@host/service")
 DEFAULT_TIMEOUT = 60  # seconds, per statement
 DEFAULT_MAX_ROWS = 5_000_000  # estimated rows above which a table needs --full or --sample
+PAUSE = 10  # seconds without a question, after which the session is looked at before it is used again
 
 # Secrets seen in this process; redact() takes them out of any text.
 _SECRETS: set[str] = set()
@@ -137,7 +139,7 @@ def _text_hint(declared: str) -> str | None:
     d = declared.lower()
     if d in ("raw(16)", "binary(16)"):  # how GUIDs are stored where there is no type for them
         return "text"
-    if d in ("bit", "binary_double", "binary_float"):  # SQL Server's true / false (elsewhere: bit(n)); Oracle's numbers
+    if d in ("bit", "bit(1)", "binary_double", "binary_float"):  # true or false; Oracle's numbers
         return None
     if d.startswith("set(") or any(k in d for k in ("char", "text", "uuid", "json", "enum", "citext", "inet", "cidr", "macaddr", "clob",
                             "uniqueidentifier", "xml", "geography", "geometry", "hierarchyid", "rowid")):
@@ -237,18 +239,16 @@ def load_database(url: str, opts: DbOptions | None = None) -> Database:
             sizes = [min(r.estimate or 1, opts.sample or r.estimate or 1) * len(r.columns) for r in tables]
             for i, rel in enumerate(tables):
                 name = names[(rel.schema, rel.name)]
-                limit = opts.sample if opts.sample is not None else None
-                sampling = bool(limit) and (not rel.estimate or rel.estimate > limit)
-                method = opts.sample_method if sampling else None
                 if opts.progress:
                     about = f"about {n_of(rel.estimate, 'row')}" if rel.estimate else "size unknown"
-                    how = (f", {'first' if method == 'first' else 'a random'} {n_of(limit, 'row')}" if sampling else "")
+                    how = (f", {'first' if opts.sample_method == 'first' else 'a random'} {n_of(opts.sample, 'row')}"
+                           if opts.sample and (not rel.estimate or rel.estimate > opts.sample) else "")
                     opts.progress.part(sum(sizes[:i]), sum(sizes), name, sizes[i])
                     opts.progress.say(f"Reading {name} ({about}{how})")
                 try:
-                    _read_table(db, server, rel, name, limit, Path(tmp), method, int_pk.get((rel.schema, rel.name)))
-                except server.errors as exc:
-                    db.skipped.append({"file": name, "reason": f"could not be read: {_driver_message(exc)}"})
+                    _read_table(db, server, rel, name, Path(tmp), opts, int_pk.get((rel.schema, rel.name)))
+                except (*server.errors, ValueError, OverflowError) as exc:  # the last two: a driver that has no Python value for one of the server
+                    db.unread(name, f"could not be read: {_driver_message(exc)}")
                     _recover(server)
         _add_keys(db, keys, names)
     except InputError:
@@ -291,28 +291,50 @@ class Remote:
     def __init__(self, server: Server, rels: dict[str, Rel]):
         self.server, self.rels = server, rels
         self._index: dict[str, list[list[str]]] = {}
+        self._asked = time.monotonic()
 
-    def _indexes(self, table: str) -> list[list[str]]:
+    def _awake(self) -> Server:
+        """The server, for a question that may come long after the last one."""
+        last, self._asked = self._asked, time.monotonic()
+        if self._asked - last > PAUSE:
+            self.server.awake()
+        return self.server
+
+    def _indexes(self, table: str) -> list[list[str]] | None:
+        """None when the server cannot say: then the lookup that follows fails, too, and says why."""
         if table not in self._index:
-            self._index[table] = self.server.index_columns(self.rels[table])
+            try:
+                self._index[table] = self._awake().index_columns(self.rels[table])
+            except self.server.errors:
+                _recover(self.server)
+                return None
         return self._index[table]
 
     def has_index(self, table: str, column: str) -> bool:
-        return any(cols[:1] == [column] for cols in self._indexes(table))
+        return self.has_index_on(table, [column])
 
     def has_index_on(self, table: str, columns: list[str]) -> bool:
         """An index whose first columns are exactly these (in any order)."""
-        return any(set(cols[:len(columns)]) == set(columns) for cols in self._indexes(table))
+        indexes = self._indexes(table)
+        return indexes is None or any(set(cols[:len(columns)]) == set(columns) for cols in indexes)
 
     def lookup(self, table: str, column: str, values: list[str]) -> set[str]:
         """The values that the server finds in table.column."""
         return {t[0] for t in self.lookup_tuples(table, [column], [(v,) for v in values])}
 
-    def lookup_tuples(self, table: str, columns: list[str], tuples: list) -> set[tuple]:
-        """The combinations of values that the server finds in table(columns)."""
+    def lookup_tuples(self, table: str, columns: list[str], tuples: list, twice: bool = False) -> set[tuple]:
+        """The combinations of values that the server finds in table(columns); twice: in more than one row."""
         try:
-            return self.server.find(self.rels[table], columns, [tuple(t) for t in tuples])
+            return self._awake().find(self.rels[table], columns, [tuple(t) for t in tuples], twice)
         except self.server.errors as exc:
+            _recover(self.server)
+            raise LookupFailed(_driver_message(exc)) from None
+
+    def query(self, sql: str, most: int):
+        """What a SELECT of the report gives: the names of its columns, then its rows. LookupFailed when the server cannot answer."""
+        try:
+            yield from self._awake().query(sql, most)
+        except (*self.server.errors, ValueError, OverflowError) as exc:  # the last two: see load_database
             _recover(self.server)
             raise LookupFailed(_driver_message(exc)) from None
 
@@ -324,7 +346,7 @@ class Remote:
 
 
 class LookupFailed(Exception):
-    """A lookup on the server failed (time limit, permissions); the message is already redacted."""
+    """A question to the server failed (time limit, permissions); the message is already redacted."""
 
 
 def _recover(server: Server) -> None:
@@ -335,22 +357,48 @@ def _recover(server: Server) -> None:
         pass
 
 
-def _read_table(db: Database, server: Server, rel: Rel, name: str, limit: int | None, tmp: Path,
-                method: str | None = None, pk: str | None = None) -> None:
+def _fetch(server: Server, rel: Rel, path: Path, most: int | None, at_random: bool, pk: str | None) -> tuple[int, str | None, str | None]:
+    """Write the rows of a table to a file, at most so many of them. Returns how many, and when the table has more: how they were picked
+    ("first" or "random"), with a note. The server's own count of the rows can be old, or a guess, so it never says that these were all:
+    the first rows are asked for with one row more than wanted, and then it is certain."""
+    def save(batches) -> int:
+        n = 0
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            for batch in batches:
+                f.write("".join(",".join(cell(v) for v in row) + "\n" for row in (batch[:max(0, most - n)] if most else batch)))
+                n += len(batch)
+        return n
+
+    note = None
+    if at_random and (rel.estimate or 0) > most:
+        rows, note = server.random_sample(rel, most, pk)
+        if rows is not None:
+            return save(rows), "random", note
+    n = save(server.stream(rel, most and most + 1))
+    if not most or n <= most:
+        return n, None, None
+    if (rel.estimate or 0) <= most:
+        rel.estimate = None  # wrong, so nobody knows the size
+        if at_random:
+            rows, note = server.random_sample(rel, most, pk)
+            if rows is not None:
+                return save(rows), "random", note
+    return most, "first", note
+
+
+def _read_table(db: Database, server: Server, rel: Rel, name: str, tmp: Path, opts: DbOptions, pk: str | None = None) -> None:
     declared = {c.name: c.type for c in rel.columns}
     hints = {c.name: h for c in rel.columns if (h := _text_hint(c.type))}
     ident = f"t{len(db.tables)}"
     csv_path = tmp / f"{ident}.csv"
-    n = 0
-    note = None
-    if method == "random":
-        batches, note = server.random_sample(rel, limit, pk)
-    else:
-        batches = server.stream(rel, limit)
-    with open(csv_path, "w", encoding="utf-8", newline="") as f:
-        for batch in batches:
-            n += len(batch)
-            f.write("".join(",".join(cell(v) for v in row) + "\n" for row in batch))
+    how = opts.sample, bool(opts.sample) and opts.sample_method == "random", pk
+    try:
+        n, picked, note = _fetch(server, rel, csv_path, *how)
+    except (ValueError, OverflowError):
+        if not server.days_as_text(rel):
+            raise
+        _recover(server)
+        n, picked, note = _fetch(server, rel, csv_path, *how)
     raw = f"raw_{ident}"
     columns = "{" + ", ".join(f"{ql(c)}: 'VARCHAR'" for c in declared) + "}"
     db.con.execute(
@@ -361,12 +409,14 @@ def _read_table(db: Database, server: Server, rel: Rel, name: str, limit: int | 
     csv_path.unlink()
     if db.kind == "oracle":  # its DATE also holds a time; when that is midnight in every row, the column holds dates
         for c in (qi(c.name) for c in rel.columns if c.type == "DATE"):
-            if db.con.execute(f"SELECT bool_and({c} LIKE '% 00:00:00') FROM {qi(raw)}").fetchone()[0]:
-                db.con.execute(f"UPDATE {qi(raw)} SET {c} = left({c}, 10)")
+            if db.con.execute(f"SELECT bool_and({c} LIKE '% 00:00:00' OR {c} LIKE '% 00:00:00 BC') FROM {qi(raw)}").fetchone()[0]:
+                db.con.execute(f"UPDATE {qi(raw)} SET {c} = replace({c}, ' 00:00:00', '')")
+    if db.kind == "mysql":  # what most programs use its BIT(1) for
+        for c in (qi(c.name) for c in rel.columns if c.type.lower() == "bit(1)"):
+            db.con.execute(f"UPDATE {qi(raw)} SET {c} = CASE {c} WHEN '01' THEN 'true' WHEN '00' THEN 'false' ELSE {c} END")
     fmt = db.kind
-    part = method is not None and (rel.estimate is None or rel.estimate > n or rel.estimate == 0)  # not every row was read
     table = typed_from_raw(db.con, raw, ident, name, f"{rel.schema}.{rel.name}", fmt, text_hint=hints,
-                            declared=declared, text_dates=db.text_dates(name, whole=not part))
+                            declared=declared, text_dates=db.text_dates(name, whole=picked is None))
     for c in table.columns:  # the database's types say more than the values about what is an identifier
         if not c.id_like and id_like_name(c.name):
             c.id_like = True
@@ -374,24 +424,23 @@ def _read_table(db: Database, server: Server, rel: Rel, name: str, limit: int | 
         c.nullable, c.default, c.comment, c.loose_text = d.nullable, d.default, d.comment, d.loose
     table.comment = rel.comment
     table.estimated_rows = rel.estimate
-    if part:
-        if note and note.startswith(FIRST_ROWS):  # random asked for, but the table has no key to do it with
-            method = "first"
-        table.sampled = {"rows_read": n, "estimated_rows": rel.estimate, "method": method, "note": note}
+    if picked:
+        table.sampled = {"rows_read": n, "estimated_rows": rel.estimate, "method": picked, "note": note}
     db.tables.append(table)
 
 
 def _add_keys(db: Database, keys, names: dict) -> None:
+    read = {t.name for t in db.tables}
     for kind, s, t, cols, rs, rt, rcols in keys:
         name = names.get((s, t))
-        if name is None:
+        if name not in read:
             continue
         table = db.table(name)
         if kind == "p":
             table.declared_pk = list(cols)  # more than one column: checked by composite.py
             continue
         parent = names.get((rs, rt))
-        if parent is None:
+        if parent not in read:
             db.warnings.append(f"Declared foreign key {name}({', '.join(cols)}) points to {rs}.{rt}, which was not "
                                f"read (another schema, or skipped); not checked.")
             continue

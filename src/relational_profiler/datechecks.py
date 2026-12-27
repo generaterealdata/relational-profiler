@@ -22,9 +22,9 @@ import re
 from dataclasses import dataclass
 
 from .keys import Link
-from .loader import Column, Database, InputError, Table, as_text, qi
+from .loader import Column, Database, InputError, Table, natural, one_per_key, paired, qi
 from .names import normalize, table_stems
-from .util import json_value, n_of, rnd
+from .util import json_value, n_of, percent, rnd
 
 WORST_ROWS = 5
 DATE_KINDS = ("date", "timestamp")
@@ -53,7 +53,13 @@ SEQUENCES = [
     ({"birth", "born", "dob", "birthdate", "birthday"}, {"death", "died", "deceased"}),
     ({"birth", "born", "dob", "birthdate", "birthday"}, {"hire", "hired", "joined", "enrolled", "graduated"}),
 ]
-MOSTLY_BROKEN = 0.5  # an order found by name that most rows break is a wrong assumption, not a list of errors
+# An order found by name that most rows break is a wrong assumption, not a list of errors; so is one that many rows break. (In data
+# made at random it is about half of them.)
+MOSTLY_BROKEN, OFTEN_BROKEN, MANY_ROWS = 0.5, 0.25, 10
+
+
+def _wrong_assumption(violations: int, compared: int) -> bool:
+    return bool(compared) and violations > (OFTEN_BROKEN if violations >= MANY_ROWS else MOSTLY_BROKEN) * compared
 
 
 @dataclass
@@ -174,14 +180,11 @@ def run_date_checks(db: Database, links: list[Link], specs: list[DateSpec] | Non
         for given, t in ((s.later_table, lt), (s.earlier_table, et)):
             if t is None:
                 raise InputError(f"dates: no table named '{given}'. Tables: {', '.join(x.name for x in db.tables)}")
-        for t, col in ((lt, s.later_column), (et, s.earlier_column)):
-            try:
-                c = t.column(col)
-            except KeyError:
-                raise InputError(f"dates: table {t.name} has no column '{col}'") from None
+        later, earlier = lt.find_column(s.later_column, "dates"), et.find_column(s.earlier_column, "dates")
+        for t, c in ((lt, later), (et, earlier)):
             if c.kind not in DATE_KINDS or c.is_text:
-                raise InputError(f"dates: {t.name}.{col} does not hold dates (it is {c.type})")
-        s.later_table, s.earlier_table = lt.name, et.name
+                raise InputError(f"dates: {t.name}.{c.name} does not hold dates (it is {c.type})")
+        s.later_table, s.later_column, s.earlier_table, s.earlier_column = lt.name, later.name, et.name, earlier.name
         if lt.name != et.name:
             s.link = _find_link(links, lt.name, et.name)
             if s.link is None:
@@ -196,7 +199,7 @@ def run_date_checks(db: Database, links: list[Link], specs: list[DateSpec] | Non
 
 
 def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidden: set) -> dict:
-    from .sqltext import sql_dates_apart, sql_join, sql_name, sql_table
+    from .sqltext import sql_dates_apart, sql_join, sql_name, sql_one_per_key, sql_table
 
     lt, et = db.table(s.later_table), db.table(s.earlier_table)
     lc, ec = lt.column(s.later_column), et.column(s.earlier_column)
@@ -217,7 +220,8 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
         child_is_later = link.child_table == lt.name
         lk, ek = (link.child_column, link.parent_column) if child_is_later else (link.parent_column, link.child_column)
         lk, ek = lt.column(lk), et.column(ek)
-        frm = f"FROM {lt.sql} c JOIN {et.sql} p ON {as_text(ek, lk)('p.')} = {as_text(lk, ek)('c.')}"
+        parent = one_per_key(et, ek.name, ec.name) if child_is_later and ec.name != ek.name else et.sql
+        frm = f"FROM {lt.sql} c JOIN {parent} p ON {paired(ek, lk)('p.')} = {paired(lk, ek)('c.')}"
         pair = sql_join(lk, ek)
     both = f"c.{qi(lc.name)} IS NOT NULL AND {'c' if same else 'p'}.{qi(ec.name)} IS NOT NULL"
     bad = f"{later} < {earlier}{tol}"
@@ -231,7 +235,7 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
         worst = [{"key": json_value(kv), "later": json_value(a), "earlier": json_value(b), "days": d}
                  for kv, a, b, d in db.con.execute(
                      f"SELECT {k}, {later}, {earlier}, {days} AS d {frm} WHERE {both} AND {bad} "
-                     f"ORDER BY d{'' if k == 'NULL' else ', ' + k} LIMIT {WORST_ROWS}").fetchall()]
+                     f"ORDER BY d, {natural(k, later)} LIMIT {WORST_ROWS}").fetchall()]
     max_days = None
     if violations:
         max_days = db.con.execute(
@@ -250,7 +254,7 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
         sql = "\n".join([
             f"SELECT c.*, p.{sql_name(ec.name)} AS {sql_name(et.name + '_' + ec.name)}",
             f"FROM {sql_table(lt.name)} c",
-            f"JOIN {sql_table(et.name)} p ON {pair}",
+            f"JOIN {sql_table(et.name) if parent == et.sql else sql_one_per_key(et, ek.name, ec.name)} p ON {pair}",
             f"WHERE {pair_sql[0]} < {pair_sql[1]}",
             f"ORDER BY {first};"])
     sid = f"{lt.name}.{lc.name} >= {et.name}.{ec.name}"
@@ -261,10 +265,9 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
         summary = f"in order in all {compared:,} {lt.name} rows compared"
     else:
         one = violations == 1
-        pct = f"{share * 100:.1f}%".replace(".0%", "%")
         whose = (f"the {ec.name} of {'its' if one else 'their'} {et.name} row" if not same
                  else f"{'its' if one else 'their'} {ec.name}")
-        summary = (f"{violations:,} of {compared:,} {lt.name} rows ({pct}) {'has' if one else 'have'} {lc.name} "
+        summary = (f"{violations:,} of {compared:,} {lt.name} rows ({percent(share)}) {'has' if one else 'have'} {lc.name} "
                    f"before {whose}" + (f"; up to {n_of(max_days, 'day')} early"
                                         if max_days else ""))
     return {
@@ -278,7 +281,7 @@ def _run(db: Database, s: DateSpec, include_values: bool, child_keys: dict, hidd
         "tolerance_days": s.tolerance_days,
         "rows_compared": compared,
         "violations": violations,
-        "likely_meaning_differs": bool(s.origin == "auto" and compared and violations / compared > MOSTLY_BROKEN),
+        "likely_meaning_differs": s.origin == "auto" and _wrong_assumption(violations, compared),
         "share": rnd(share) if share is not None else None,
         "max_days_early": max_days,
         "child_key": key_col,

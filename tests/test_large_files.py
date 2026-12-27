@@ -149,3 +149,17 @@ def test_totals_are_not_checked_over_part_of_the_child_rows(tmp_path):
     p = profile(tmp_path, sample=990, totals=["orders.total=order_items.line_total"])
     assert p.data["totals"] == []
     assert "was not done: only part of order_items was read" in p.to_json()
+
+
+def test_a_wide_file_read_from_disk_is_read_like_a_small_one(folder, monkeypatch):
+    from relational_profiler import loader
+
+    kinds = [lambda i, k: str(i * k % 97), lambda i, k: f"{i * k % 50}.5", lambda i, k: f"2025-0{1 + i % 9}-1{k % 10}", lambda i, k: ["true", "false"][i * k % 2],
+             lambda i, k: ["red", "green", "n/a"][i * k % 3], lambda i, k: f"0{i * k % 1000:04d}", lambda i, k: "" if i % 3 else f"{k} kg"]
+    write_csv(folder, "export", ["row_id"] + [f"c{k}" for k in range(74)], [[str(i)] + [kinds[k % 7](i, k + 1) for k in range(74)] for i in range(1, 121)])
+    small = profile(folder).data
+    monkeypatch.setattr(loader, "LARGE_BYTES", 1000)
+    large = profile(folder).data
+    assert small["tables"][0]["column_count"] == 75 and small["tables"][0]["columns"] == large["tables"][0]["columns"]
+    assert [f["message"] for f in small["findings"]] == [f["message"] for f in large["findings"]]
+    assert {c["type"] for c in large["tables"][0]["columns"]} == {"integer", "decimal", "date", "boolean", "text"}

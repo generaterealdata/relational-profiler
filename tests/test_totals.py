@@ -230,3 +230,10 @@ def test_a_named_pair_needs_no_clear_match(folder):
     loose(folder, "total", "price", lambda i: (sum(prices(i)) * 1.18, [[x] for x in prices(i)]))
     [r] = profile(folder, totals=["orders.total = order_items.price"]).data["totals"]
     assert r["origin"] == "user" and r["mismatches"] == 100
+
+
+def test_one_amount_for_all_rows_is_no_total(folder):
+    """A fee that every order has is not the sum of its lines, however often that happens to be true."""
+    write_csv(folder, "orders", ["order_id", "customer", "total"], [[str(i), f"C{i}", "20.00"] for i in range(1, 41)])
+    write_csv(folder, "order_lines", ["line_id", "order_id", "amount"], [[str(i), str((i - 1) // 2 + 1), "10.00" if i % 9 else "4.00"] for i in range(1, 81)])
+    assert profile(folder).data["totals"] == []

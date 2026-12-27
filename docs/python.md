@@ -13,8 +13,10 @@ p.dbml()     # also: p.data_dictionary(), p.markdown(), p.mermaid(), p.to_json()
 
 `profile()` takes a path or a database URL and the same settings as the command line, with underscores:
 `sample=100_000`, `min_score=0.7`, `config="links.yml"` (or `config=False` for none), `auto_rules=False`,
-`auto_duplicates=False`, `mask_pii=True` to hide [personal values](personal-data.md), `include_values=False` to hide every
-value, `quick=True` for a [quick look](large-files.md#a-quick-look).
+`auto_duplicates=False`, `auto_values=False`, `mask_pii=True` to hide [personal values](personal-data.md), `include_values=False` to hide
+every value, `quick=True` for a [quick look](large-files.md#a-quick-look), `rows_out="wrong_rows"` for the rows as CSV files,
+`save_checks="checks.yml"` for [checks from the data](checks.md#checks-from-the-data). What can be there more than once is a list
+(`totals=[...]`, `dates=[...]`, `checks=[...]`); one alone needs none: `totals="orders.total=order_items.line_total"`.
 `progress=True` shows a progress line in a terminal or a notebook.
 
 ```python
@@ -25,7 +27,26 @@ write_docs("data/", "database-docs")               # one page per table, see doc
 write_docs("data/", "database-docs", format="markdown")
 ```
 
-Both take the same options for reading the data.
+Both take the same options for reading the data. All three at once, as pages that link to each other:
+
+```python
+from relational_profiler import write_all
+
+pages = write_all("data/", "pages")                # pages.report is the same as profile("data/")
+```
+
+## Compare
+
+```python
+from relational_profiler import compare
+
+c = compare("last_month/", "this_month/")          # folders, files, database URLs, DataFrames, or two report.json files
+c.write_html("changes.html")
+c.data["rows"]                                     # per table: added, removed, changed, and which columns
+c.failures(fail_on=["rows"])                       # one plain sentence per difference; empty when the data is the same
+```
+
+See [Compare](compare.md).
 
 ## In a notebook
 

@@ -155,6 +155,106 @@ def test_person_word_name_in_any_table(folder, word):
     assert all(v["confidence"] in ("high", "medium") for v in f.values())
 
 
+def test_a_word_for_a_person_and_names_as_values(folder):
+    """patient, attending_doctor: without _name behind it, nearly all of many different values must be written like full names."""
+    def name(i):
+        return f"{FIRST[i % 10]} {LAST[i // 10 % 10]}"
+
+    towns, teams = ["Boston", "Denver", "Toronto", "Oslo"], ["Red Sox", "Blue Jays", "Lions"]
+    names = {"patient": name, "attending_doctor": lambda i: f"Dr. {name(i + 7)}", "Customer": name, "teacher2": name}
+    others = {"student": lambda i: ["Full Time", "Part Time", "On Leave"][i % 3], "visitor": lambda i: f"{towns[i % 4]} {teams[i % 3]}",
+              "member": lambda i: ["Norway", "Costa Rica", "Chile", "Peru", "Ghana", "Kenya", "Nepal", "Qatar", "Malta", "Fiji", "Mali"][i % 11],
+              "last_customer": lambda i: f"C-{i}", "employee": lambda i: f"{LAST[i % 10]} {['Ltd', 'Group'][i % 2]} {i}"}
+    phone_table(folder, {**names, **others})
+    p = profile(folder)
+    assert {c: (f["kind"], f["confidence"]) for (_, c), f in flags(p).items()} == dict.fromkeys(names, ("person_name", "high"))
+    hidden = {c["name"] for c in profile(folder, mask_pii=True).data["tables"][0]["columns"] if c["values_hidden"]}
+    assert hidden == set(names)
+
+
+PERSONS = [f"{a} {b}" for b in LAST for a in ("Anna", "Ben", "Carlos", "Dmitri", "Elena", "Fatima", "Giovanni", "Hiroshi", "Ingrid", "Jo\u00e3o", "Lars", "Vendela")]
+
+
+def person(i):
+    return PERSONS[i * 7 % len(PERSONS)]
+
+
+def test_names_of_people_in_a_column_with_any_name(folder):
+    """Nearly all values are written like full names, and many of them have a usual first name in them."""
+    names = {"buyer": person, "created_by": person, "Kunde": lambda i: ", ".join(reversed(person(i).split())), "signed": lambda i: f"Dr. {person(i)}",
+             "column_17": lambda i: person(i).upper()}
+    things = {
+        "capital": "San Salvador;Buenos Aires;Addis Ababa;Kuala Lumpur;Port Louis;Santo Domingo;New Delhi;Abu Dhabi;San Jose;Mexico City;Panama City;Phnom Penh",
+        "car": "Aston Martin;Alfa Romeo;Land Rover;Rolls Royce;Mercedes Benz;Great Wall;General Motors;Lynk Co;Austin Healey;De Tomaso;Hispano Suiza",
+        "stage": "In Transit;Not Started;On Hold;Ready To Ship;In Review;Sent Back;Under Way;Left Behind;Paid Out;Picked Up;Signed Off",
+        "dish": "Caesar Salad;Peach Melba;Beef Wellington;Apple Pie;Green Curry;Pad Thai;Fish Soup;Lemon Tart;Rice Pudding;Onion Rings;Garlic Bread",
+        "area": "Costa Rica;Sierra Leone;Sri Lanka;Saudi Arabia;South Africa;El Salvador;Puerto Rico;Cape Verde;New Zealand;Hong Kong;North Macedonia"}
+    others = {c: (lambda i, some=v.split(";"): some[i % len(some)]) for c, v in things.items()}
+    others |= {c: person for c in ("city", "Birthplace_City", "product", "team_name", "brand", "school", "song", "supplier", "ship")}  # called after a person
+    phone_table(folder, {**names, **others}, 100)
+    p = profile(folder)
+    assert {c: (f["kind"], f["confidence"]) for (_, c), f in flags(p).items()} == dict.fromkeys(names, ("person_name", "medium"))
+    assert flags(p)[("things", "buyer")]["reasons"] == ["100% of the values look like people's names", "many of them have a usual first name in them"]
+    assert {c["name"] for c in profile(folder, mask_pii=True).data["tables"][0]["columns"] if c["values_hidden"]} == set(names)
+
+
+def test_the_names_of_hotels_and_suppliers(folder):
+    """Some hotels are called like people, and they have an e-mail address, too. But suppliers can be people."""
+    first = "Victoria Florence Savoy Bristol Regent Plaza Majestic Royal Grand Park Central Imperial Continental Harbour Astoria".split()
+    hotels = [f"{a} {b}" for b in "Palace Lodge Garden Manor Court Heights Terrace Residence".split() for a in first]
+    people = [f"{a} {b}" for b in "Berg Dahl Eklund Falk Holm Lind Nilsson Strand".split() for a in "Anna Erik Fatima Hanna Ivan Julia Karl Lena Maria Omar Petra Ravi Sofia Tomas Vera".split()]
+    for table, names in (("hotels", hotels), ("projects", hotels), ("export", hotels), ("suppliers", people), ("sheet1", people)):
+        write_csv(folder, table, ["id", "name", "email"], [[str(i), n, f"info{i}@mailbox.net"] for i, n in enumerate(names, 1)])
+    p = profile(folder)
+    found = {t["name"]: c.get("personal_data") for t in p.data["tables"] for c in t["columns"] if c["name"] == "name"}
+    assert {t for t, x in found.items() if x} == {"suppliers", "sheet1"}
+    assert {(x["kind"], x["confidence"], x["reasons"][1]) for x in found.values() if x} == {("person_name", "medium", "many of them have a usual first name in them")}
+
+
+def test_a_few_names_in_a_large_table(folder, monkeypatch):
+    """Only a part of very many values is looked at, but never of a column that has only a few names in it."""
+    import relational_profiler.pii as pii
+
+    write_csv(folder, "sales", ["sale_id", "seller", "buyer", "remark"],
+              [[str(i), PERSONS[i % 12], f"{person(i)} {LAST[i // 121]}", f"Word {chr(65 + i % 26)}x{chr(97 + i // 26 % 26)}"] for i in range(1, 1201)])
+    for most in (200_000, 60):
+        monkeypatch.setattr(pii, "VALUES_LOOKED_AT", most)
+        assert set(flags(profile(folder))) == {("sales", "seller"), ("sales", "buyer")}
+
+
+def test_names_in_other_letters(folder):
+    """In a column called after people. The first names that are known are in Latin letters."""
+    russian = [f"{a} {b}" for a in ("\u0418\u0432\u0430\u043d", "\u0410\u043d\u043d\u0430", "\u041f\u0435\u0442\u0440") for b in ("\u041f\u0435\u0442\u0440\u043e\u0432", "\u041e\u0440\u043b\u043e\u0432", "\u041a\u0438\u043c", "\u0411\u0435\u043b\u043e\u0432")]
+    chinese = [a + b for a in "\u738b\u674e\u5f20\u5218\u9648" for b in "\u4f1f\u82b3\u5a1c\u654f"]
+    write_csv(folder, "visits", ["visit_id", "patient", "teacher", "town"], [[str(i), russian[i % 12], chinese[i % 20], chinese[i % 19]] for i in range(1, 81)])
+    assert {c: f["kind"] for (_, c), f in flags(profile(folder)).items()} == {"patient": "person_name", "teacher": "person_name"}
+
+
+def test_tables_that_are_read_together(folder, monkeypatch):
+    """Small tables are read in one query: each column keeps its own shares, however the tables are put together."""
+    import relational_profiler.pii as pii
+
+    write_csv(folder, "a", ["a_id", "town", "email", "buyer"], [[str(i), f"Town {i % 9}", f"p{i}@mailbox.org", person(i)] for i in range(1, 41)])
+    write_csv(folder, "b", ["b_id", "ip", "colour"], [[str(i), f"10.0.0.{i}", ["red", "blue"][i % 2]] for i in range(1, 61)])
+    write_csv(folder, "c", ["c_id", "doctor_name", "street", "seller"], [[str(i), f"Dr. {person(i)}", f"{i} Baker Street", PERSONS[i % 12]] for i in range(1, 81)])
+    want = {("a", "email"): "email", ("a", "buyer"): "person_name", ("b", "ip"): "ip_address", ("c", "doctor_name"): "person_name", ("c", "street"): "address",
+            ("c", "seller"): "person_name"}
+    found = []
+    for most in (1_000_000, 300, 1):
+        monkeypatch.setattr(pii, "READ_TOGETHER", most)
+        found.append(flags(profile(folder)))
+        assert {k: f["kind"] for k, f in found[-1].items()} == want, most
+    assert found[0] == found[1] == found[2] and found[0][("a", "email")]["share"] == 1
+
+
+def test_the_column_name_next_to_an_e_mail_address(folder):
+    """A table that is not called after people: another column that only people have says what the names are."""
+    write_csv(folder, "export", ["nr", "name", "email"], [[str(i), f"{FIRST[i % 10]} {LAST[i // 10 % 10]}", f"p{i}@mailbox.org"] for i in range(1, 61)])
+    write_csv(folder, "sheet1", ["nr", "name", "email"], [[str(i), f"{LAST[i % 10]} {['Foods', 'Steel', 'Paper'][i % 3]} Ltd", f"c{i}@mailbox.org"] for i in range(1, 61)])
+    write_csv(folder, "sheet2", ["nr", "name"], [[str(i), f"{LAST[i % 10]} {['Valley', 'Bridge', 'Point'][i % 3]}"] for i in range(1, 61)])
+    assert {k: f["kind"] for k, f in flags(profile(folder)).items()} == {("export", "name"): "person_name", ("export", "email"): "email", ("sheet1", "email"): "email"}
+
+
 def test_names_of_things_are_not_people(folder):
     """Two capitalised words are not enough: the column must be about a person."""
     kinds = {"product_name": lambda i: f"Garden {LAST[i % 10]}", "supplier_name": full, "company_name": full, "city_name": full,
@@ -315,6 +415,16 @@ PHONES = {"phone1": lambda i: f"98765 4{i:04d}", "phone2": lambda i: f"0412 345 
           "contact_no": lambda i: f"98765 4{i:04d}", "whatsapp": lambda i: f"98765 4{i:04d}", "home_phone_2": lambda i: f"0412 345 {i:03d}"}
 
 
+def test_columns_about_a_phone_or_an_email_are_not_personal(folder):
+    """phone_type and email_status tell something about the phone and the e-mail, and do not hold them."""
+    kinds = {"phone_type": ["mobile", "home", "work"], "email_status": ["sent", "bounced"], "email_verified": ["yes", "no"], "address_type": ["bill", "ship"],
+             "phone_country": ["DE", "FR"], "email_domain": ["mail.org", "post.net"], "passport_state": ["valid", "expired"]}
+    write_csv(folder, "contacts", ["contact_id", *kinds], [[i, *(v[i % len(v)] for v in kinds.values())] for i in range(1, 80)])
+    p = profile(folder)
+    assert flags(p) == {}
+    assert not [f for f in p.data["findings"] if f["kind"].startswith("pii")]
+
+
 def test_short_and_numbered_phone_names(folder):
     phone_table(folder, PHONES)
     assert {c: (f["kind"], f["confidence"]) for (_, c), f in flags(profile(folder)).items()} == dict.fromkeys(PHONES, ("phone", "high"))
@@ -450,3 +560,43 @@ def test_fail_on_pii(folder, tmp_path):
     p = profile(test)
     assert flags(p)[("users", "email")]["test_data"] is True
     assert [x["kind"] for x in p.data["findings"] if x.get("table") == "users"] == ["pii_possible"]
+
+
+def test_a_part_of_a_large_table_says_the_same(folder, monkeypatch):
+    """In the test, 6,000 rows are large. One contact in twelve is "none": the part has as many of them."""
+    names = [f"{a} {b}{c}" for a in ("Anna", "Boris", "Carla", "David", "Elena", "Frank") for b in ("Berg", "Dahl", "Holm", "Lund", "Moen") for c in ("", "son", "sen", "stad")]
+    write_csv(folder, "export", ["nr", "contact", "reach_me_at", "who", "remark"], [
+        [str(i), f"p{i}@mailbox.net" if i % 12 else "none", f"+47 912 {i // 100:02d} {i % 100:03d}", names[i * 7 % 120] if i % 20 else "Not known", f"note {i * 7 % 900}"]
+        for i in range(1, 6001)])
+    whole = {c["name"]: c["personal_data"] for c in profile(folder).data["tables"][0]["columns"]}
+    assert {k: v and v["kind"] for k, v in whole.items()} == {"nr": None, "contact": "email", "reach_me_at": "phone", "who": "person_name", "remark": None}
+    monkeypatch.setattr("relational_profiler.pii.ROWS_TESTED", 1000)
+    monkeypatch.setattr("relational_profiler.pii.VALUES_LOOKED_AT", 500)
+    part = {c["name"]: c["personal_data"] for c in profile(folder).data["tables"][0]["columns"]}
+    assert {k: v and (v["kind"], v["confidence"]) for k, v in part.items()} == {k: v and (v["kind"], v["confidence"]) for k, v in whole.items()}
+    assert round(whole["contact"]["share"], 3) == 0.917 and 0.88 < part["contact"]["share"] < 0.95 and part["contact"] != whole["contact"]
+
+
+def test_a_large_table_with_few_different_rows(folder, monkeypatch):
+    """The same few rows again and again: a part of them, chosen by their values, could be none. In the test, 100 rows are many."""
+    monkeypatch.setattr("relational_profiler.pii.ROWS_TESTED", 100)
+    write_csv(folder, "log", ["sent_to", "result"], [[f"{name}@mailbox.net", result] for name in ("anna", "boris") for result in ("sent", "failed", "late")] * 500)
+    assert [c["personal_data"] and c["personal_data"]["kind"] for c in profile(folder).data["tables"][0]["columns"]] == ["email", None]
+
+
+def test_the_patterns_that_are_left_out_would_change_nothing(folder, monkeypatch):
+    """Names of people and free addresses are looked for only in columns that are named so. Looking for them everywhere finds the same."""
+    from relational_profiler import pii
+
+    words = {"people": ["Ada Lovelace", "Dr. Alan Turing", "Zoë Müller", "Ludwig van Beethoven", "李小龍"], "single": ["Ada", "Alan", "Zoë", "Björn", "Ludwig"],
+             "streets": ["Av. Brigadeiro Faria Lima, 2170", "12 High Street", "Hauptstr. 5", "Rua Ägypten 7", "4 Mill Lane"],
+             "things": ["Blue Kettle", "Acme Ltd", "Team Rocket", "Paris", "Red Lamp 5"], "mails": [f"p{i}@firm.org" for i in range(5)]}
+    names = ["name", "full_name", "first_name", "doctor_name", "patient_name", "patient", "product_name", "contact", "address", "home_address2", "street", "city", "title",
+             "owner", "customer_name", "e_mail", "phone_no", "comment", "surname", "geburtsdatum"]
+    for t, (table, kind) in enumerate((a, b) for a in ("customers", "products", "doctors", "visits") for b in words):
+        write_csv(folder, f"{table}_{t}", ["id", *names], [[i, *(words[kind][(i + j) % 5] for j in range(len(names)))] for i in range(1, 41)])
+    now = profile(folder, quick=True).data
+    monkeypatch.setattr(pii, "FOR_PEOPLE", set())
+    all_of_them = profile(folder, quick=True).data
+    flags = [[(t["name"], c["name"], c["personal_data"]) for t in d["tables"] for c in t["columns"]] for d in (now, all_of_them)]
+    assert flags[0] == flags[1] and sum(1 for *_, f in flags[0] if f) > 100

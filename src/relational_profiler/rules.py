@@ -9,7 +9,8 @@ Rules (each with the rows that break it, and SQL that lists them):
 - derived columns: line_total = quantity x unit_price, total = subtotal + tax + shipping, within a tolerance;
 - date order inside a table found from the values (beyond the named pairs of datechecks.py);
 - overlapping periods and per-row limits (limits.py);
-- rare spellings: a value seen once or twice that is one letter away from a common value of the same column.
+- rare spellings: a value seen once or twice that is one letter away from a common value of the same column;
+- rules between linked tables: orders without lines, two invoices for one order, circles of managers (relations.py).
 
 Design hints (never problems):
 - copied columns: a column that repeats the parent row's value along a link (orders.customer_name and
@@ -21,15 +22,18 @@ The thresholds are deliberately strict; the bar is no wrong findings on real sam
 
 from __future__ import annotations
 
+import random
+import re
 from itertools import combinations, permutations
 
 from .keys import Link
-from .loader import Column, Database, Table, as_text, qi
-from .names import normalize, split_key_suffix, table_stems
-from .sqltext import sql_dates, sql_filled, sql_join, sql_literal, sql_name, sql_table
-from .util import json_value, n_of, percent, rnd
+from .loader import Column, Database, Table, has_value, natural, one_per_key, paired, qi, ql
+from .messy import NULL_WORDS, UNKNOWN_WORDS
+from .names import name_words, normalize, split_key_suffix, table_stems
+from .sqltext import sql_dates, sql_filled, sql_join, sql_literal, sql_name, sql_one_per_key, sql_readable, sql_table
+from .util import example, json_value, n_of, percent, rnd
 
-RULE_KINDS = ("column_rule", "conditional", "derived", "date_order", "overlap", "row_limit", "rare_value")
+RULE_KINDS = ("column_rule", "conditional", "derived", "date_order", "overlap", "row_limit", "rare_value", "state_rows", "no_rows", "two_rows", "kept_date", "loop")
 DESIGN_KINDS = ("copied_column", "code_list")
 MIN_ROWS = 30  # tables with fewer rows are not searched for rules
 EXAMPLES = 5
@@ -37,6 +41,7 @@ MIN_COPY_SHARE = 0.8  # a column that agrees with its parent less often is anoth
 MAX_PRICE_CHANGES = 0.005  # more rows than this with another price: prices were changed, they are not wrong
 ONE_OFF_SHARE = 0.7  # exceptions are errors when most stand alone; the same other value again and again is a change
 MAX_HOLDING = 40  # rules that hold with no exceptions, kept in the result
+MANY_KEYS, PART = 50_000, 50  # of a column with so many different values, a fiftieth of them is looked at first
 
 NUMERIC = ("integer", "decimal")
 DATES = ("date", "timestamp")
@@ -65,8 +70,6 @@ def _words(name: str) -> set[str]:
     return {w for w in normalize(name).split("_") if w}
 
 
-
-
 def _usable(c: Column) -> bool:
     return c.kind not in ("empty", "other") and bool(c.profile) and c.non_null >= MIN_ROWS
 
@@ -75,24 +78,33 @@ def _avg_len(c: Column) -> float:
     return ((c.profile or {}).get("length") or {}).get("avg") or 0
 
 
-def _lev(a: str, b: str) -> int:
-    """Edit distance: insert, delete or replace one character, or swap two neighbours (Grenada, Grneada)."""
-    before, prev = [], list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            d = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
-            if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
-                d = min(d, before[j - 2] + 1)
-            cur.append(d)
-        before, prev = prev, cur
-    return prev[-1]
+def slip(a: str, b: str) -> str | None:
+    """How one text becomes the other with one slip of the finger inside one word: "swapped" (Grneada), "missing" (a letter too few or
+    too many: Grenda) or "changed" (another letter). None: two values. A digit, a letter that stands alone (Type A and B), a numeral
+    (Phase I and II) and a letter in front (typical, atypical) make another value."""
+    x, y = (re.findall(r"[^\W\d_]+|[0-9]+", v) for v in (a, b))
+    differ = [(p, q) for p, q in zip(x, y) if p != q]
+    if len(x) != len(y) or len(differ) != 1:
+        return None
+    short, long = sorted(differ[0], key=len)
+    if len(short) < 4 or short.isdigit() or long.isdigit() or re.fullmatch("[ivxlcdm]+", short + long, re.I):
+        return None
+    at = next((i for i in range(len(short)) if short[i] != long[i]), len(short))
+    if len(short) == len(long):
+        if short[at + 1:] == long[at + 1:]:
+            return "changed"
+        return "swapped" if short[at:at + 2] == long[at:at + 2][::-1] and short[at + 2:] == long[at + 2:] else None
+    return "missing" if at and short[at:] == long[at + 1:] else None
 
 
 def _mode_share(db: Database, t: Table, c: Column) -> float:
+    """How much of the column its most common value fills."""
     q = qi(c.name)
-    top = db.con.execute(f"SELECT max(n) FROM (SELECT count(*) AS n FROM {t.sql} WHERE {q} IS NOT NULL "
-                         f"GROUP BY {q})").fetchall()[0][0] or 0
+    if known := (c.profile or {}).get("top_values"):
+        top = known[0]["count"]
+    else:
+        top = db.con.execute(f"SELECT max(n) FROM (SELECT count(*) AS n FROM {t.sql} WHERE {q} IS NOT NULL "
+                             f"GROUP BY {q})").fetchall()[0][0] or 0
     return top / c.non_null if c.non_null else 1.0
 
 
@@ -104,6 +116,8 @@ class _Ctx:
         self.tol, self.tol_pct = tolerance, tolerance_pct
         self.link_children = {(l.child_table, c) for l in links if l.accepted
                               for c in (l.child_columns or [l.child_column])}
+        self.unknown: dict[tuple[str, str], list[str]] = {}  # see _not_known()
+        self.deciders: dict[tuple[str, str], list[str]] = {}  # (table, column): the columns that decide it, see _settled_by()
 
     def personal(self, t: Table, c: Column) -> bool:
         return (t.name, c.name) in self.db.personal
@@ -114,9 +128,19 @@ class _Ctx:
     def key(self, t: Table) -> str | None:
         return self.keys.get(t.name)
 
+    def told_by(self, t: Table) -> list[str]:
+        """The columns that tell the reader which row it is: the key, when it may be shown."""
+        names = [k] if (k := self.key(t)) else t.several.columns if t.several else []
+        return [] if any((t.name, x) in self.hidden for x in names) else list(names)
+
     def key_expr(self, t: Table, alias: str = "") -> str:
-        k = self.key(t)
-        return f"{alias}{qi(k)}" if k and (t.name, k) not in self.hidden else "NULL"
+        """The key of a row, to show: one value, or those of several columns with a comma between them."""
+        cols = [f"{alias}{qi(x)}" for x in self.told_by(t)] or ["NULL"]
+        return cols[0] if len(cols) == 1 else f"concat_ws(', ', {', '.join(f'CAST({x} AS VARCHAR)' for x in cols)})"
+
+    def by_key(self, t: Table, *more: str, alias: str = "") -> str:
+        """ORDER BY for examples: the key, then more."""
+        return natural(*([f"{alias}{qi(x)}" for x in self.told_by(t)] or ["NULL"]), *more)
 
 
 def rule_result(kind, rid, table, columns, rule, confidence, evidence, checked, exceptions, examples, sql, summary):
@@ -142,8 +166,10 @@ def _fd_hint(a: str, b: str) -> str | None:
         return "a country decides its name, code or currency"
     if wa & ITEM_WORDS and wb & ITEM_ATTRS:
         return "an item decides its own price, name or category"
-    stem, suf = split_key_suffix(a)
-    if suf in ("id", "key", "code", "ref", "ident", "uuid", "guid", "sku") and stem and normalize(b).startswith(stem + "_") and normalize(b) != normalize(a):
+    (stem, suf), one, other = split_key_suffix(a), normalize(a), normalize(b)
+    joined = {w for w in name_words(a) if len(w) >= 4} if "_" not in one + other else set()  # customerid, customername
+    if one != other and (suf in ("id", "key", "code", "ref", "ident", "uuid", "guid", "sku") and stem and other.startswith(stem + "_")
+                         or any(other.startswith(w) for w in joined)):
         return f"'{b}' is named after '{a}'"
     return None
 
@@ -170,6 +196,20 @@ def _scope(t: Table, a: Column) -> Column | None:
     return None
 
 
+def _one_value(db: Database, t: Table, keys: list[str], some: list[Column], where: str = "") -> list[tuple]:
+    """For each of these columns: the rows whose key comes twice or more, those of them whose key has one value only, and the number of such keys."""
+    out, knn = [], " AND ".join(f"{k} IS NOT NULL" for k in keys)
+    for start in range(0, len(some), 10):  # a query with many columns takes longer than many queries
+        ten = some[start:start + 10]
+        n, one = ", ".join(f"count({qi(b.name)})" for b in ten), ", ".join(f"min({_same(b)}) = max({_same(b)})" for b in ten)
+        found = {i: numbers for i, *numbers in db.con.execute(
+            f"SELECT i, sum(n) FILTER (WHERE n >= 2), sum(n) FILTER (WHERE n >= 2 AND one), count(*) FILTER (WHERE n >= 2) FROM ("
+            f"SELECT unnest(range({len(ten)})) AS i, unnest([{n}]) AS n, unnest([{one}]) AS one FROM {t.sql} WHERE {knn}{where} GROUP BY {', '.join(keys)}) "
+            f"GROUP BY i").fetchall()}
+        out += [tuple(x or 0 for x in found.get(i, (0, 0, 0))) for i in range(len(ten))]
+    return out
+
+
 def _column_rules(ctx: _Ctx, t: Table) -> list[dict]:
     db, key = ctx.db, ctx.key(t)
     cols = [c for c in t.columns if _usable(c) and c.name != key and not _audit(c.name)]
@@ -183,34 +223,38 @@ def _column_rules(ctx: _Ctx, t: Table) -> list[dict]:
     found: dict[tuple[str, str], dict] = {}
     for a in a_cands:
         scope = _scope(t, a)
-        bs = [b for b in b_all if b.name != a.name and b.distinct <= a.distinct * 1.05 + 2 and mode[b.name] < 0.9
+        # what is decided has no more different values than what decides it, but for the wrong ones and those written in another way
+        bs = [b for b in b_all if b.name != a.name and mode[b.name] < 0.9
+              and b.distinct <= a.distinct * 1.05 + 2 + (0.05 * a.non_null if _fd_hint(a.name, b.name) else 0)
               and not (scope and (b is scope or "country" in _words(b.name)))
               and (a.distinct <= a.non_null / 3 or _fd_hint(a.name, b.name))]
         if not bs:
             continue
         keys = ([_same(scope)] if scope else []) + [_same(a)]
-        knn = " AND ".join(f"{k} IS NOT NULL" for k in keys)
-        inner = ", ".join(f"count({qi(b.name)}) AS n{i}, count(DISTINCT {_same(b)}) AS d{i}" for i, b in enumerate(bs))
-        outer = ", ".join(f"sum(n{i}) FILTER (WHERE n{i} >= 2), sum(n{i}) FILTER (WHERE n{i} >= 2 AND d{i} = 1)"
-                          for i in range(len(bs)))
-        row = db.con.execute(f"SELECT {outer} FROM (SELECT {inner} FROM {t.sql} WHERE {knn} "
-                             f"GROUP BY {', '.join(keys)})").fetchall()[0]
-        for i, b in enumerate(bs):
-            grouped, pure = row[2 * i] or 0, row[2 * i + 1] or 0
-            if grouped < 20 or pure / grouped < 0.5:
+        if a.distinct >= MANY_KEYS:  # the customers of millions of orders: a part of them shows that they do not decide the product, the price...
+            part = _one_value(db, t, keys, bs, f" AND hash({_same(a)}) % {PART} = 0")
+            bs = [b for b, (rows, pure, n) in zip(bs, part) if n < 200 or pure >= rows / 4 or _fd_hint(a.name, b.name) or _parent_says(ctx, t, a, b)]
+        for b, (grouped, pure, groups) in zip(bs, _one_value(db, t, keys, bs)):
+            # nine cities with one wrong postal code each leave no group that is all the same: look closer when the names speak for it
+            if grouped < 20 or pure / grouped < 0.5 and not _fd_hint(a.name, b.name) and not _parent_says(ctx, t, a, b):
                 continue
-            g = _fd_groups(t, keys, _same(b))
-            tot, top, groups = db.con.execute(
-                f"{g}, m AS (SELECT {_ks(keys)}, sum(n) AS tot, max(n) AS top FROM g GROUP BY ALL) "
-                f"SELECT coalesce(sum(tot), 0), coalesce(sum(top), 0), count(*) FROM m WHERE tot >= 2").fetchall()[0]
+            known, value = [_known(ctx, t, c) for c in ([scope] if scope else []) + [a]], _known(ctx, t, b)
+            tot = top = grouped
+            if pure < grouped or known != keys or value != _same(b):  # otherwise the first query has said it all
+                tot, top, groups = db.con.execute(
+                    f"{_fd_groups(t, known, value)}, m AS (SELECT {_ks(keys)}, sum(n) AS tot, max(n) AS top FROM g GROUP BY ALL) "
+                    f"SELECT coalesce(sum(tot), 0), coalesce(sum(top), 0), count(*) FROM m WHERE tot >= 2").fetchall()[0]
             if tot < 20 or groups < 5:
                 continue
             agree = top / tot
             base_err, err = 1 - mode[b.name], 1 - agree
             if agree < 0.98 or err > 0.15 * base_err:
                 continue
-            found[(a.name, b.name)] = {"a": a, "b": b, "scope": scope, "keys": keys, "tot": int(tot),
+            found[(a.name, b.name)] = {"a": a, "b": b, "scope": scope, "keys": known, "value": value, "tot": int(tot),
                                        "exc": int(tot - top), "groups": int(groups)}
+    for (an, bn), f in found.items():
+        if _fd_hint(an, bn) or f["exc"] <= 0.005 * f["tot"]:
+            ctx.deciders.setdefault((t.name, bn), []).append(an)
     out = []
     for (an, bn), f in found.items():
         both_ways = (bn, an) in found
@@ -223,7 +267,7 @@ def _column_rules(ctx: _Ctx, t: Table) -> list[dict]:
         conf = "high" if hint else "medium"
         if conf == "medium" and f["exc"] and (f["exc"] / f["tot"] > 0.005):
             continue  # a pattern without names to back it: only near-perfect ones are listed
-        one_off = _one_off_share(db, t, keys, _same(b)) if f["exc"] else 1.0
+        one_off = _one_off_share(db, t, keys, f["value"]) if f["exc"] else 1.0
         if one_off < ONE_OFF_SHARE or (_words(b.name) & PRICE_WORDS and f["exc"] > MAX_PRICE_CHANGES * f["tot"]):
             conf = "medium"  # e.g. a product whose price was changed: a second price on many rows
         within = f" within each {scope.name}" if scope else ""
@@ -231,6 +275,9 @@ def _column_rules(ctx: _Ctx, t: Table) -> list[dict]:
               f"them {b.name} is the same as in the other rows with that {a.name}{within}"]
         if both_ways:
             ev.append(f"it also holds the other way round: {b.name} decides {a.name}")
+        cols_k = ([scope] if scope else []) + [a]
+        if words := sorted({w for c in cols_k + [b] for w in _not_known(ctx, t, c)}):
+            ev.append(f"rows with a word for 'not known' ({', '.join(words)}) are left out")
         if conf == "medium" and hint and one_off >= ONE_OFF_SHARE:
             ev.append(f"prices change over time, so {percent(f['exc'] / f['tot'])} of rows with another price are not "
                       f"taken for errors")
@@ -244,19 +291,20 @@ def _column_rules(ctx: _Ctx, t: Table) -> list[dict]:
         rule = f"each {a.name} has one {b.name}{within}" + (" (and the other way round)" if both_ways else "")
         examples = []
         if f["exc"] and ctx.values_ok(t.name, a.name, b.name, *([scope.name] if scope else [])):
-            g = _fd_groups(t, keys, _same(b))
+            g = _fd_groups(t, keys, f["value"])
             ks = _ks(keys)
             join = " AND ".join(f"u.k{i} = r.k{i}" for i in range(len(keys)))
+            order = natural(*(f"r.k{i}" for i in reversed(range(len(keys)))), "r.b")
             rows = db.con.execute(
                 f"{g}, r AS (SELECT {ks}, b, n, row_number() OVER (PARTITION BY {ks} ORDER BY n DESC, b) AS rn, "
                 f"sum(n) OVER (PARTITION BY {ks}) AS tot FROM g) "
                 f"SELECT r.k{len(keys) - 1}, {'r.k0' if scope else 'NULL'}, u.b, u.n, r.b, r.n FROM r "
                 f"JOIN r AS u ON {join} AND u.rn = 1 "
-                f"WHERE r.rn > 1 AND r.tot >= 2 ORDER BY r.n DESC, r.k{len(keys) - 1} LIMIT {EXAMPLES}").fetchall()
-            examples = [{"value": json_value(x[0]), **({scope.name: json_value(x[1])} if scope else {}),
-                         "usual": json_value(x[2]), "usual_rows": x[3], "other": json_value(x[4]),
+                f"WHERE r.rn > 1 AND r.tot >= 2 ORDER BY r.n DESC, {order} LIMIT {EXAMPLES}").fetchall()
+            said = {(c.name, v): _as_most_write(db, t, c, v) for c, i in ((a, 0), (b, 2), (b, 4)) for v in {x[i] for x in rows}}
+            examples = [{"value": json_value(said[a.name, x[0]]), **({scope.name: json_value(x[1])} if scope else {}),
+                         "usual": json_value(said[b.name, x[2]]), "usual_rows": x[3], "other": json_value(said[b.name, x[4]]),
                          "other_rows": x[5]} for x in rows]
-        cols_k = ([scope] if scope else []) + [a]
         sb, st = sql_name(b.name), sql_table(t.name)
         part = ", ".join(f"{_same(c, 'x')} AS k{i}" if _varied(c) else f"{sql_name(c.name)} AS k{i}"
                          for i, c in enumerate(cols_k))
@@ -266,14 +314,14 @@ def _column_rules(ctx: _Ctx, t: Table) -> list[dict]:
         sql = "\n".join([
             "WITH counts AS (",
             f"  SELECT {part}, {value} AS v, COUNT(*) AS n FROM {st}",
-            f"  WHERE {' AND '.join(f'{sql_name(c.name)} IS NOT NULL' for c in cols_k + [b])} "
+            f"  WHERE {' AND '.join(f'{sql_name(c.name)} IS NOT NULL{_but_words(ctx, t, c)}' for c in cols_k + [b])} "
             f"GROUP BY {', '.join(str(i + 1) for i in range(len(cols_k) + 1))}",
             "), usual AS (",
             f"  SELECT {ks}, v FROM (SELECT {ks}, v, ROW_NUMBER() OVER (PARTITION BY {ks} ORDER BY n DESC, v) AS r "
             f"FROM counts) x WHERE r = 1",
             ")",
             f"SELECT t.*, u.v AS {sql_name('usual_' + normalize(b.name))} FROM {st} t JOIN usual u ON {on}",
-            f"WHERE {_same(b, 't.')} <> u.v",
+            f"WHERE {_same(b, 't.')} <> u.v{_but_words(ctx, t, b, 't.')}",
             f"ORDER BY {', '.join(f't.{sql_name(c.name)}' for c in cols_k)};"])
         if f["exc"]:
             summary = (f"{n_of(f['exc'], 'row')} of {f['tot']:,} ({percent(f['exc'] / f['tot'])}) "
@@ -297,6 +345,38 @@ def _same(c: Column, ref: str = "") -> str:
     DuckDB, "x" for the report's SQL, "t." for the same with a table alias."""
     q = qi(c.name) if not ref else (ref if ref != "x" else "") + sql_name(c.name)
     return f"LOWER(TRIM({q}))" if _varied(c) else q
+
+
+def _as_most_write(db: Database, t: Table, c: Column, v):
+    """Berlin, where _same() has compared berlin."""
+    if not _varied(c):
+        return v
+    q = qi(c.name)
+    return db.con.execute(f"SELECT {q} FROM {t.sql} WHERE {_same(c)} = ? GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1", [v]).fetchall()[0][0]
+
+
+def _not_known(ctx: _Ctx, t: Table, c: Column) -> list[str]:
+    """The words for "not known" that a text column holds (unknown, n/a, tbd), in small letters. Such a word is no value: a postal code
+    does not decide it, and it decides nothing."""
+    if not c.is_text:
+        return []
+    if (t.name, c.name) not in ctx.unknown:
+        v = f"lower(trim({qi(c.name)}))"
+        words = ", ".join(ql(w) for w in NULL_WORDS + UNKNOWN_WORDS if any(ch.isalpha() for ch in w))
+        ctx.unknown[(t.name, c.name)] = [w for w, in ctx.db.con.execute(f"SELECT DISTINCT {v} FROM {t.sql} WHERE {v} IN ({words}) ORDER BY 1").fetchall()]
+    return ctx.unknown[(t.name, c.name)]
+
+
+def _known(ctx: _Ctx, t: Table, c: Column) -> str:
+    """_same() for DuckDB, empty where the value is a word for "not known"."""
+    words = _not_known(ctx, t, c)
+    return f"CASE WHEN lower(trim({qi(c.name)})) NOT IN ({', '.join(map(ql, words))}) THEN {_same(c)} END" if words else _same(c)
+
+
+def _but_words(ctx: _Ctx, t: Table, c: Column, ref: str = "") -> str:
+    """The same for the SQL of the report."""
+    words = _not_known(ctx, t, c)
+    return f" AND LOWER(TRIM({ref}{sql_name(c.name)})) NOT IN ({', '.join(map(sql_literal, words))})" if words else ""
 
 
 def _one_off_share(db: Database, t: Table, keys: list[str], qb: str) -> float:
@@ -323,14 +403,17 @@ def _fd_groups(t: Table, keys: list[str], qb: str) -> str:
 # ------------------------------------------------------------------ conditional rules
 
 def _filled(c: Column, ref: str = "", portable: bool = False) -> str:
+    """The condition that a column has a value, for the rows of Table.every (portable: for the reader)."""
     q = ref + (sql_name(c.name) if portable else qi(c.name))
-    if portable and c.text_date:
+    if portable and (c.text_date or c.gaps):
         return sql_filled(c, ref)
     if c.is_text:
         return f"({q} IS NOT NULL AND TRIM({q}) <> '')"
+    if c.kind in NUMERIC and c.aside and not portable:  # 12 kg is not nothing
+        return f"coalesce({q} <> 0, {has_value(c, ref)})"
     if c.kind in NUMERIC:
-        return f"({q} IS NOT NULL AND {q} <> 0)"
-    return f"{q} IS NOT NULL"
+        return f"({sql_filled(c, ref) if portable else f'{q} IS NOT NULL'} AND {q} <> 0)"
+    return sql_filled(c, ref) if portable else has_value(c, ref)
 
 
 def _related(words_a: set[str], words_b: set[str]) -> bool:
@@ -361,14 +444,15 @@ def _conditional_rules(ctx: _Ctx, t: Table) -> list[dict]:
                                    and (not c.id_like or _words(c.name) & STATUS_WORDS)):
             s_cands.append(c)
     out = []
-    for s in s_cands[:10]:
+    s_cands = sorted(s_cands, key=lambda c: not _words(c.name) & STATE_WORDS)[:10]  # with many flags, the status first
+    for s in sorted(s_cands, key=lambda c: c.position):
         xs = [c for c in t.columns if c.name not in (s.name, key) and c.kind not in ("empty", "other")
-              and c.profile][:60]
+              and c.profile and not c.always_filled][:60]  # a column that is always filled depends on nothing
         if not xs:
             continue
         qs = qi(s.name)
         aggs = ", ".join(f"count(*) FILTER (WHERE {_filled(x)})" for x in xs)
-        groups = db.con.execute(f"SELECT {qs}, count(*), {aggs} FROM {t.sql} WHERE {qs} IS NOT NULL "
+        groups = db.con.execute(f"SELECT {qs}, count(*), {aggs} FROM {t.every} WHERE {qs} IS NOT NULL "
                                 f"GROUP BY {qs} ORDER BY 2 DESC, 1").fetchall()
         found = []
         for i, x in enumerate(xs):
@@ -446,11 +530,11 @@ def _conditional_rules(ctx: _Ctx, t: Table) -> list[dict]:
                 show_x = ctx.values_ok(t.name, x.name)
                 other = f" OR ({qs} IN ({in_empty}) AND {_filled(x)})" if empty_v else ""
                 rows = db.con.execute(
-                    f"SELECT {ctx.key_expr(t)}, {qs}, {qx if show_x else 'NULL'} FROM {t.sql} "
+                    f"SELECT {ctx.key_expr(t)}, {qs}, {qx if show_x else 'NULL'} FROM {t.every} "
                     f"WHERE ({qs} IN ({in_full}) AND NOT {_filled(x)}){other} "
-                    f"LIMIT {EXAMPLES}", full_v + empty_v).fetchall()
-                examples = [{"key": json_value(k), s.name: json_value(sv) if show else None,
-                             x.name: json_value(xv) if show_x else None} for k, sv, xv in rows]
+                    f"ORDER BY {ctx.by_key(t, qs)} LIMIT {EXAMPLES}", full_v + empty_v).fetchall()
+                examples = [example(json_value(k), {s.name: json_value(sv) if show else None, x.name: json_value(xv) if show_x else None})
+                            for k, sv, xv in rows]
             summary = (f"{n_of(exc, 'row')} of {checked:,} ({percent(exc / checked)}) break{'s' if exc == 1 else ''} it"
                        if exc else f"holds in all {n_of(checked, 'row')}")
             out.append(rule_result("conditional", f"{t.name}.{s.name} decides whether {t.name}.{x.name} is filled",
@@ -474,19 +558,21 @@ def _plausible(db: Database, t: Table, tgt: Column, ops: list[Column], forms: li
                           f"WHERE {qi(tgt.name)} IS NOT NULL USING SAMPLE reservoir(400 ROWS) REPEATABLE (7)").fetchall()
     if len(rows) < 20:
         return forms
-    data = [dict(zip(names, r)) for r in rows]
+    random.Random(7).shuffle(rows)  # the sample may be in the order of the table
+    data = [(dict(zip(names, r)), r[0], max(ctx.tol, abs(r[0]) * ctx.tol_pct / 100) + 1e-9) for r in rows]
     out = []
     for f in forms:
-        calc = compile(_python_formula(f[1]), "formula", "eval")
-        tried = held = 0
-        for d in data:
+        calc = eval(f"lambda d: {_python_formula(f[1])}", {"__builtins__": {}})  # noqa: S307 (our own text)
+        tried = missed = 0
+        for d, want, near in data:
             if any(d[n] is None for n in f[2]):
                 continue
             tried += 1
-            want = d[tgt.name]
-            held += abs(want - eval(calc, {"__builtins__": {}}, {"d": d})) <= max(  # noqa: S307 (our own text)
-                ctx.tol, abs(want) * ctx.tol_pct / 100) + 1e-9
-        if tried < 10 or held >= 0.8 * tried:
+            if not abs(want - calc(d)) <= near:
+                missed += 1
+                if missed >= 10 and missed > tried / 2:
+                    break  # a formula that holds in 95% of the rows never looks like this
+        if tried < 10 or missed <= 0.2 * tried:
             out.append(f)
     return out
 
@@ -605,7 +691,8 @@ def _derived(ctx: _Ctx, t: Table) -> list[dict]:
             rows = db.con.execute(
                 f"SELECT {ctx.key_expr(t)}, {qt}, {expr} AS e FROM {t.sql} WHERE {qt} IS NOT NULL AND "
                 + " AND ".join(f"{qi(x)} IS NOT NULL" for x in names)
-                + f" AND NOT abs({qt} - ({expr})) {near} ORDER BY abs({qt} - ({expr})) DESC LIMIT {EXAMPLES}"
+                + f" AND NOT abs({qt} - ({expr})) {near} ORDER BY round(abs({qt} - ({expr})), 6) DESC, {ctx.by_key(t, qt)} "
+                  f"LIMIT {EXAMPLES}"
             ).fetchall()
             examples = [{"key": json_value(k), "value": json_value(v), "expected": rnd(e, 6),
                          "difference": rnd((v or 0) - (e or 0), 6)} for k, v, e in rows]
@@ -616,6 +703,7 @@ def _derived(ctx: _Ctx, t: Table) -> list[dict]:
         cond = f"ABS({stg} - ({sexpr})) > {ctx.tol:g}"
         if ctx.tol_pct:
             cond += f" AND ABS({stg} - ({sexpr})) > ABS({stg}) * {ctx.tol_pct / 100:g}"
+        cond += sql_readable(tgt, *(c for c in t.columns if c.name in names))
         sql = f"SELECT t.*, {sexpr} AS expected\nFROM {st} t\nWHERE {cond}\nORDER BY ABS({stg} - ({sexpr})) DESC;"
         summary = (f"{n_of(exc, 'row')} of {n:,} ({percent(exc / n)}) {'does' if exc == 1 else 'do'} not add up"
                    if exc else f"adds up in all {n_of(n, 'row')}")
@@ -628,7 +716,7 @@ def _derived(ctx: _Ctx, t: Table) -> list[dict]:
 
 def _date_order(ctx: _Ctx, t: Table, named: set) -> list[dict]:
     db = ctx.db
-    cols = [c for c in t.columns if c.kind in DATES and not c.is_text and _usable(c)][:12]
+    cols = [c for c in t.columns if c.kind in DATES and not c.is_text and _usable(c) and c.distinct >= 3][:12]  # one date for all rows: no order
     pairs = [(a, b) for a, b in combinations(cols, 2)
              if (t.name, a.name, b.name) not in named and (t.name, b.name, a.name) not in named]
     if not pairs:
@@ -659,10 +747,9 @@ def _date_order(ctx: _Ctx, t: Table, named: set) -> list[dict]:
         examples = []
         if exc and ctx.values_ok(t.name, early.name, late.name):
             rows = db.con.execute(
-                f"SELECT {ctx.key_expr(t)}, {x}, {y}, date_diff('day', CAST({y} AS DATE), CAST({x} AS DATE)) AS d "
-                f"FROM {t.sql} WHERE {y} < {x} ORDER BY d DESC LIMIT {EXAMPLES}").fetchall()
-            examples = [{"key": json_value(k), early.name: json_value(e), late.name: json_value(lv), "days": d}
-                        for k, e, lv, d in rows]
+                f"SELECT {ctx.key_expr(t)}, {x}, {y}, date_diff('day', CAST({y} AS DATE), CAST({x} AS DATE)) "
+                f"FROM {t.sql} WHERE {y} < {x} ORDER BY 4 DESC, {ctx.by_key(t, x)} LIMIT {EXAMPLES}").fetchall()
+            examples = [example(json_value(k), {early.name: json_value(e), late.name: json_value(lv)}, days=d) for k, e, lv, d in rows]
         both = sql_dates(early, late)
         sql = f"SELECT *\nFROM {sql_table(t.name)}\nWHERE {both[1]} < {both[0]}\nORDER BY {both[0]};" if both else None
         ev = [f"{late.name} is on or after {early.name} in {ok:,} of {n_of(n, 'row')} with both dates ({percent(ok / n)})",
@@ -677,12 +764,24 @@ def _date_order(ctx: _Ctx, t: Table, named: set) -> list[dict]:
 
 # ------------------------------------------------------------------ rare spellings
 
+def _settled_by(ctx: _Ctx, t: Table, c: Column, rare, common) -> str | None:
+    """The column that says which value is meant: every other order to this address goes to Germany, so Gertany is no other country."""
+    q = qi(c.name)
+    for a in ctx.deciders.get((t.name, c.name), []):
+        if not ctx.db.con.execute(f"SELECT count(*) FROM {t.sql} WHERE {q} = ? AND ({qi(a)} IS NULL OR {qi(a)} NOT IN (SELECT {qi(a)} FROM {t.sql} "
+                                  f"WHERE {q} = ? AND {qi(a)} IS NOT NULL))", [rare, common]).fetchall()[0][0]:
+            return a
+    return None
+
+
 def _rare_values(ctx: _Ctx, t: Table) -> list[dict]:
+    from .values import spelled
+
     db, key = ctx.db, ctx.key(t)
     out = []
     for c in t.columns:
         folded = (c.profile or {}).get("distinct_after_trim_and_case") or c.distinct
-        if (not c.is_text or c.name == key or ctx.personal(t, c) or not _usable(c)
+        if (not c.is_text or c.name == key or ctx.personal(t, c) and not c.full_names or not _usable(c)
                 or not 3 <= folded <= 40 or c.non_null < 100 or c.id_like):
             continue
         counts = db.con.execute(f"SELECT {qi(c.name)}, count(*) FROM {t.sql} WHERE {qi(c.name)} IS NOT NULL "
@@ -698,31 +797,36 @@ def _rare_values(ctx: _Ctx, t: Table) -> list[dict]:
                 continue
             for fv, fn in freq:
                 f = fv.strip().lower()
-                if fn < 20 * n or f == r:
-                    continue  # same after case and spaces: already a column warning
-                d = _lev(r, f)
-                if d == 1 or (d == 2 and len(r) >= 10):
-                    hits.append((v, n, fv, fn))
+                if fn < 20 * n or spelled(f) == spelled(r):
+                    continue  # the same word, written in another way: values.py
+                if how := slip(r, f):
+                    hits.append((v, n, fv, fn, how))
                     break
-        if not hits:
-            continue
-        exc = sum(h[1] for h in hits)
-        show = ctx.include_values
-        if show:
-            rule = "; ".join(f"'{json_value(v)}' ({n_of(n, 'row')}) looks like a misspelling of '{json_value(fv)}' "
-                             f"({n_of(fn, 'row')})" for v, n, fv, fn in hits[:EXAMPLES])
-        else:
-            rule = f"{n_of(len(hits), 'rare value')} one letter away from a common value"
-        ev = [f"{c.name} holds {n_of(c.distinct, 'different value')} in {n_of(c.non_null, 'row')}; the rare ones are seen at most "
-              f"twice, the common ones at least 20 times as often, and they differ by one letter (two for long "
-              f"values)"]
-        examples = ([{"value": json_value(v), "rows": n, "common": json_value(fv), "common_rows": fn}
-                     for v, n, fv, fn in hits[:EXAMPLES]] if show else [])
-        sql = (f"SELECT *\nFROM {sql_table(t.name)}\nWHERE {sql_name(c.name)} IN "
-               f"({', '.join(sql_literal(v) for v, *_ in hits)});") if show else None
-        out.append(rule_result("rare_value", f"{t.name}.{c.name} rare spellings", t.name, [c.name], rule, "high", ev,
-                           c.non_null, exc, examples, sql,
-                           f"{n_of(exc, 'row')} {'holds' if exc == 1 else 'hold'} a rare spelling of a common value"))
+        # another letter can make another word (Shirts and Skirts, Ireland and Iceland); a letter that is missing or swapped hardly ever does
+        settled = {h[0]: _settled_by(ctx, t, c, h[0], h[2]) for h in hits if h[4] == "changed"}
+        show = ctx.values_ok(t.name, c.name)
+        for sure in (True, False):
+            some = [h[:4] for h in hits if bool(settled.get(h[0], True)) == sure]
+            if not some:
+                continue
+            exc = sum(h[1] for h in some)
+            if show and not ctx.personal(t, c):
+                rule = "; ".join(f"'{json_value(v)}' ({n_of(n, 'row')}) {'looks like' if sure else 'may be'} a misspelling of '{json_value(fv)}' "
+                                 f"({n_of(fn, 'row')})" for v, n, fv, fn in some[:EXAMPLES])
+            else:
+                rule = f"{n_of(len(some), 'rare value')} one letter away from a common value"
+            ev = [f"{c.name} holds {n_of(c.distinct, 'different value')} in {n_of(c.non_null, 'row')}; the rare ones are seen at most "
+                  f"twice, the common ones at least 20 times as often, and they differ by one letter" + ("" if sure else
+                  ", which can make another word, too")]
+            if sure and (by := sorted({a for a in settled.values() if a})):
+                ev.append(f"another letter can make another word, but the other rows with the same {' or '.join(by)} hold the common value")
+            examples = ([{"value": json_value(v), "rows": n, "common": json_value(fv), "common_rows": fn}
+                         for v, n, fv, fn in some[:EXAMPLES]] if show else [])
+            sql = (f"SELECT *\nFROM {sql_table(t.name)}\nWHERE {sql_name(c.name)} IN "
+                   f"({', '.join(sql_literal(v) for v, *_ in some)});") if show else None
+            out.append(rule_result("rare_value", f"{t.name}.{c.name} {'rare spellings' if sure else 'possible misspellings'}", t.name, [c.name], rule,
+                                   "high" if sure else "medium", ev, c.non_null, exc, examples, sql,
+                                   f"{n_of(exc, 'row')} {'holds' if exc == 1 else 'hold'} {'' if sure else 'what may be '}a rare spelling of a common value"))
     return out
 
 
@@ -764,9 +868,10 @@ def _copied_columns(ctx: _Ctx) -> list[dict]:
                 elif c.kind in DATES:
                     same = f"CAST({qc} AS TIMESTAMP) = CAST({qp} AS TIMESTAMP)"
                 else:
-                    same = f"CAST({qc} AS VARCHAR) = CAST({qp} AS VARCHAR)"
+                    same = f"{paired(c, p)('c.')} = {paired(p, c)('p.')}"
                 lc, lp = ct.column(l.child_column), pt.column(l.parent_column)
-                join = (f"FROM {ct.sql} c JOIN {pt.sql} p ON {as_text(lp, lc)('p.')} = {as_text(lc, lp)('c.')} WHERE {qc} IS NOT NULL AND {qp} IS NOT NULL")
+                join = (f"FROM {ct.sql} c JOIN {one_per_key(pt, lp.name, p.name)} p ON {paired(lp, lc)('p.')} = {paired(lc, lp)('c.')} "
+                        f"WHERE {qc} IS NOT NULL AND {qp} IS NOT NULL")
                 n, agree = db.con.execute(f"SELECT count(*), count(*) FILTER (WHERE {same}) {join}").fetchall()[0]
                 if n < 20 or agree / n < MIN_COPY_SHARE:
                     continue
@@ -774,7 +879,7 @@ def _copied_columns(ctx: _Ctx) -> list[dict]:
                 examples = []
                 if exc and ctx.values_ok(ct.name, c.name) and ctx.values_ok(pt.name, p.name):
                     rows = db.con.execute(f"SELECT {ctx.key_expr(ct, 'c.')}, {qc}, {qp} {join} AND NOT ({same}) "
-                                          f"LIMIT {EXAMPLES}").fetchall()
+                                          f"ORDER BY {ctx.by_key(ct, qc, qp, alias='c.')} LIMIT {EXAMPLES}").fetchall()
                     examples = [{"key": json_value(k), "copy": json_value(a), "parent": json_value(b)}
                                 for k, a, b in rows]
                 sp = sql_name(p.name)
@@ -782,7 +887,7 @@ def _copied_columns(ctx: _Ctx) -> list[dict]:
                 both = sql_dates(c, p, "c.", "p.", by_day=False) if c.kind in DATES else (f"c.{sql_name(c.name)}", f"p.{sp}")
                 sql = "\n".join([f"SELECT c.*, p.{sp} AS {sql_name(normalize(pt.name) + '_' + np_)}",
                                  f"FROM {sql_table(ct.name)} c",
-                                 f"JOIN {sql_table(pt.name)} p ON {on}",
+                                 f"JOIN {sql_one_per_key(pt, lp.name, p.name)} p ON {on}",
                                  f"WHERE {both[0]} <> {both[1]};"]) if both and on else None
                 ev = [f"along the link {l.id}, {ct.name}.{c.name} equals {pt.name}.{p.name} in {agree:,} of {n:,} "
                       f"rows ({percent(agree / n)})"]
@@ -829,6 +934,7 @@ def run_rules(db: Database, links: list[Link], child_keys: dict, date_results: l
               auto: bool = True, periods: list[str] | None = None, limits: list[str] | None = None) -> list[dict]:
     """periods / limits: rules named in the links file; auto=False runs only those."""
     from .limits import named_rules, overlapping_periods, row_limits
+    from .relations import relation_rules
 
     ctx = _Ctx(db, links, child_keys, include_values, hidden, tolerance, tolerance_pct)
     named = {(r["later"]["table"], r["later"]["column"], r["earlier"]["column"])
@@ -846,7 +952,7 @@ def run_rules(db: Database, links: list[Link], child_keys: dict, date_results: l
         found += _rare_values(ctx, t)
         found += _code_lists(ctx, t)
     if auto:
-        found += _copied_columns(ctx)
+        found += relation_rules(ctx) + _copied_columns(ctx)
     asked = named_rules(ctx, periods or [], limits or [])
     ids = {r["id"] for r in asked}
     found = [r for r in found if r["id"] not in ids] + asked

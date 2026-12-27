@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: generaterealdata/relational-profiler@v0.1.1
+      - uses: generaterealdata/relational-profiler@v0.2.0
         with:
           path: data/
           fail-on: orphans,dates
@@ -63,7 +63,7 @@ To check seed data before each commit, add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/generaterealdata/relational-profiler
-    rev: v0.1.1
+    rev: v0.2.0
     hooks:
       - id: relational-profiler
         args: [tests/seed, --fail-on, orphans]
