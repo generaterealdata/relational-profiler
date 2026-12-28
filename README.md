@@ -7,7 +7,9 @@ It shows you what looks wrong in the tables and between them: orders without a c
 wrong order, people entered twice, values that cannot be right. You get a report that opens in your browser. It runs on your
 computer, and never changes or uploads your data.
 
-![The report for the demo shop](https://raw.githubusercontent.com/generaterealdata/relational-profiler/main/docs/report-screenshot.png)
+[![The report for the demo shop](https://raw.githubusercontent.com/generaterealdata/relational-profiler/main/docs/report-screenshot.png)](https://www.generaterealdata.com/relational-profiler/demo/)
+
+[See the full example report](https://www.generaterealdata.com/relational-profiler/demo/) in your browser, without installing anything.
 
 ## Try it in one minute
 
